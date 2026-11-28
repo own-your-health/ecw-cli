@@ -123,13 +123,11 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
             let org_arg = match &cli.command {
                 Command::Patients(crate::cli::PatientsCmd::List(o)) => o,
                 Command::Records(crate::cli::RecordsCmd::Export(a)) => &a.org,
-                Command::Documents(crate::cli::DocumentsCmd::List { org, range }) => {
-                    range.validate()?;
-                    org
-                }
-                Command::Documents(crate::cli::DocumentsCmd::Download { org, .. }) => org,
+                Command::Documents(crate::cli::DocumentsCmd::List { org, .. })
+                | Command::Documents(crate::cli::DocumentsCmd::Download { org, .. }) => org,
                 _ => unreachable!("matched above"),
             };
+            crate::read::check_args(&cli.command, ctx.json())?;
             let cfg = ctx.config()?;
             let profile = source::login_profile(cli, &cfg.profiles)?;
             let (org_name, org) = orgs::resolve(org_arg.org.as_deref(), &cfg.orgs)?;

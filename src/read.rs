@@ -1,15 +1,76 @@
 //! `patients list`, `records export` and `documents list|download`: the
 //! commands that read the patient's records (`records` has the requests).
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use pk_cli_core::{output, CliError};
 use pk_cli_documents::{fs_safe, Document, DownloadBatch, Paged, RangeArgs, SavedDocument, SkippedDocument};
+use pk_med_records::{create_export_file, Finished, RecordsExport};
 
 use crate::auth::Reader;
-use crate::cli::{Command, DocumentsCmd, PatientsCmd, RecordsCmd};
+use crate::cli::{Command, DocumentsCmd, ExportArgs, PatientsCmd, RecordsCmd, BIN};
 use crate::orgs::Org;
-use crate::records::{self, PortalDoc, CCDA_ID};
+use crate::records::{self, FetchError, PortalDoc, CCDA_CATEGORY, CCDA_ID, CCDA_NAME};
+
+/// The checks a reading command's arguments get before the vault or the
+/// portal is touched.
+pub fn check_args(cmd: &Command, json: bool) -> Result<(), CliError> {
+    match cmd {
+        Command::Records(RecordsCmd::Export(args)) => export_args(args, json),
+        Command::Documents(DocumentsCmd::List { range, .. }) => range.validate(),
+        Command::Documents(DocumentsCmd::Download { id, all, output, .. }) => {
+            if *all {
+                if output.as_deref().is_some_and(|o| o == Path::new("-")) {
+                    return Err(CliError::Usage("--all saves into a directory, not stdout".into()));
+                }
+                if let Some(dir) = output {
+                    if dir.exists() && !dir.is_dir() {
+                        return Err(CliError::Usage(format!(
+                            "--all saves into a directory; {} is a file",
+                            dir.display()
+                        )));
+                    }
+                }
+            } else {
+                if id.as_deref().is_none_or(|i| i.trim().is_empty()) {
+                    return Err(CliError::Usage("give a document id from `documents list`".into()));
+                }
+                if let Some(path) = output {
+                    if path != Path::new("-") && path.is_dir() {
+                        return Err(CliError::Usage(format!(
+                            "-o names the file to write; {} is a directory",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn export_args(args: &ExportArgs, json: bool) -> Result<(), CliError> {
+    if args.ndjson && json {
+        return Err(CliError::Usage(
+            "--ndjson writes the records stream, which is the output; drop --json".into(),
+        ));
+    }
+    if let Some(s) = &args.since {
+        pk_cli_core::dates::parse_iso(s)?;
+    }
+    if args.output.is_some() && !crate::auth::test_portal() {
+        return Err(CliError::Usage(
+            "-o writes records to a plain file, which is for tests against a local server only".into(),
+        )
+        .with_remedy(format!(
+            "pipe real records into medrec: `{BIN} records export --profile <NAME> --org <PRACTICE> --ndjson | medrec \
+             import --from ecw ...`"
+        )));
+    }
+    Ok(())
+}
 
 pub fn run(
     cmd: &Command,
@@ -21,60 +82,99 @@ pub fn run(
 ) -> Result<(), CliError> {
     match cmd {
         Command::Patients(PatientsCmd::List(_)) => patients(reader, org_name, org, json),
-        Command::Records(RecordsCmd::Export(args)) => {
-            let home = reader.home();
-            let stdout = std::io::stdout();
-            let finished = records::export(
-                reader,
-                org_name,
-                org,
-                home.as_deref(),
-                args.patient.as_deref(),
-                stdout.lock(),
-            )?;
-            if !quiet {
-                let counts: Vec<String> = finished_counts(&finished);
-                eprintln!("exported {}", counts.join(", "));
-            }
-            Ok(())
-        }
+        Command::Records(RecordsCmd::Export(args)) => export(reader, org_name, org, args, json, quiet),
         Command::Documents(DocumentsCmd::List { range, .. }) => {
-            let docs = listed(reader, range)?;
+            let (docs, total) = listed(reader, range)?;
             let mut page = Paged::new("document", docs.into_iter().map(|(d, _)| d).collect());
-            page.total = Some(page.items.len() as u64);
+            page.total = Some(total);
             page.emit(json);
             Ok(())
         }
         Command::Documents(DocumentsCmd::Download { id, all, output, .. }) => {
             if *all {
-                download_all(reader, output, json)
+                download_all(reader, output.as_deref().unwrap_or(Path::new(".")), json)
             } else {
-                let id = id.as_deref().unwrap_or_default().trim();
-                if id.is_empty() {
-                    return Err(CliError::Usage("give a document id from `documents list`".into()));
-                }
-                download_one(reader, id, output, json)
+                download_one(
+                    reader,
+                    id.as_deref().unwrap_or_default().trim(),
+                    output.as_deref(),
+                    json,
+                )
             }
         }
         _ => unreachable!("app dispatches only the reading commands here"),
     }
 }
 
-fn finished_counts(f: &pk_med_records::Finished) -> Vec<String> {
-    let mut out: Vec<String> = f.trailer.counts.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    if !f.trailer.skipped.is_empty() {
-        out.push(format!("{} skipped", f.trailer.skipped.len()));
+/// The exit code of a stream that ended incomplete: its error's.
+fn incomplete_exit(f: &Finished) -> i32 {
+    f.trailer.error.as_ref().and_then(|e| e.exit_code).unwrap_or(1)
+}
+
+fn export(
+    reader: &mut Reader,
+    org_name: &str,
+    org: &Org,
+    args: &ExportArgs,
+    json: bool,
+    quiet: bool,
+) -> Result<(), CliError> {
+    let patient = args.patient.as_deref();
+    let since = args.since.as_deref();
+    let finished = match &args.output {
+        Some(dir) => {
+            let mut file = create_export_file(dir)?;
+            let finished = records::export(
+                reader,
+                org_name,
+                org,
+                patient,
+                since,
+                std::io::BufWriter::new(&mut file),
+            )?;
+            let path = file.commit(&finished)?;
+            let summary = RecordsExport::new(path.display().to_string(), &finished);
+            if json {
+                output::json(&serde_json::to_value(&summary).unwrap_or_default());
+            } else if !quiet {
+                eprintln!("wrote {} ({} resources)", path.display(), finished.trailer.total());
+            }
+            finished
+        }
+        None => {
+            let stdout = std::io::stdout();
+            records::export(reader, org_name, org, patient, since, stdout.lock())?
+        }
+    };
+    if !quiet && args.output.is_none() {
+        let mut counts: Vec<String> = finished
+            .trailer
+            .counts
+            .iter()
+            .map(|(k, n)| format!("{n} {k}"))
+            .collect();
+        if !finished.trailer.skipped.is_empty() {
+            counts.push(format!("{} skipped", finished.trailer.skipped.len()));
+        }
+        eprintln!("exported {}", counts.join(", "));
     }
-    if out.is_empty() {
-        out.push("the stream".into());
+    if !finished.trailer.complete {
+        // The trailer carries the error; exit without a second document.
+        if let Some(e) = &finished.trailer.error {
+            if !quiet {
+                eprintln!("error: {} (the stream ends incomplete)", e.message);
+            }
+        }
+        let _ = std::io::stdout().flush();
+        std::process::exit(incomplete_exit(&finished));
     }
-    out
+    Ok(())
 }
 
 /// `patients list`: the one patient a login is.
 fn patients(reader: &mut Reader, org_name: &str, org: &Org, json: bool) -> Result<(), CliError> {
     let home = reader.home();
-    let pulled = records::pull(reader, home.as_deref())?;
+    let pulled = records::pull(reader, org, home.as_deref())?;
     let o = records::organization(org_name, org, pulled.practice_name.as_deref());
     let list = pk_med_records::patient_list(vec![records::context(&pulled.patient_id, &o.id)]);
     if json {
@@ -91,14 +191,24 @@ enum Source {
     Portal(PortalDoc),
 }
 
+/// The name `--all` (and a download without -o) writes: `<date>-<id>.<ext>`,
+/// unique by id and sorted by date.
+fn file_name(id: &str, date: Option<&str>, ext: Option<&str>) -> String {
+    let stem = match date {
+        Some(d) => format!("{}-{}", fs_safe(d), fs_safe(id)),
+        None => fs_safe(id),
+    };
+    format!("{stem}.{}", ext.map(fs_safe).unwrap_or_else(|| "bin".into()))
+}
+
 /// The health record first, then the published documents, newest first,
-/// within `range`.
-fn listed(reader: &mut Reader, range: &RangeArgs) -> Result<Vec<(Document, Source)>, CliError> {
+/// within `range`, and how many there are before `--limit`.
+fn listed(reader: &mut Reader, range: &RangeArgs) -> Result<(Vec<(Document, Source)>, u64), CliError> {
     let mut out = Vec::new();
-    let mut ccda = Document::new(CCDA_ID, "Health record (C-CDA)");
-    ccda.category = Some("health record".into());
-    ccda.file = Some("health-record.xml".into());
     if range.since.is_none() && range.until.is_none() {
+        let mut ccda = Document::new(CCDA_ID, CCDA_NAME);
+        ccda.category = Some(CCDA_CATEGORY.into());
+        ccda.file = Some(file_name(CCDA_ID, None, Some("xml")));
         out.push((ccda, Source::Ccda));
     }
     let mut docs: Vec<(Document, Source)> = records::list_documents(reader)?
@@ -107,17 +217,18 @@ fn listed(reader: &mut Reader, range: &RangeArgs) -> Result<Vec<(Document, Sourc
         .map(|d| {
             let mut doc = Document::new(d.id(), d.name.clone());
             doc.date = d.date();
-            doc.category = d.kind.clone();
-            doc.file = Some(d.docname.clone()).filter(|f| !f.is_empty());
+            doc.category = Some(d.category());
+            doc.file = Some(file_name(&doc.id, doc.date.as_deref(), d.declared_type().as_deref()));
             (doc, Source::Portal(d))
         })
         .collect();
     docs.sort_by(|a, b| b.0.date.cmp(&a.0.date));
     out.extend(docs);
+    let total = out.len() as u64;
     if let Some(n) = range.limit {
         out.truncate(n as usize);
     }
-    Ok(out)
+    Ok((out, total))
 }
 
 fn in_range(date: Option<&str>, range: &RangeArgs) -> bool {
@@ -127,82 +238,64 @@ fn in_range(date: Option<&str>, range: &RangeArgs) -> bool {
     }
 }
 
-fn fetch(reader: &mut Reader, source: &Source) -> Result<Vec<u8>, CliError> {
+fn fetch(reader: &mut Reader, source: &Source) -> Result<Vec<u8>, FetchError> {
     match source {
-        Source::Ccda => records::fetch_ccda(reader),
+        Source::Ccda => records::fetch_ccda(reader).map_err(FetchError::Other),
         Source::Portal(d) => records::fetch_document(reader, d).map(|(b, _)| b),
     }
 }
 
-fn download_one(reader: &mut Reader, id: &str, path: &Path, json: bool) -> Result<(), CliError> {
-    if path.is_dir() {
-        return Err(CliError::Usage(format!(
-            "-o names the file to write; {} is a directory",
-            path.display()
-        )));
-    }
-    let all = listed(reader, &RangeArgs::default())?;
+fn download_one(reader: &mut Reader, id: &str, output: Option<&Path>, json: bool) -> Result<(), CliError> {
+    let (all, _) = listed(reader, &RangeArgs::default())?;
     let (doc, source) = all.into_iter().find(|(d, _)| d.id == id).ok_or_else(|| {
-        CliError::NotFound(format!("no document `{id}`")).with_remedy("`ecw documents list` shows the ids")
+        CliError::NotFound("no document with that id".into())
+            .with_remedy(format!("`{BIN} documents list` shows the ids"))
     })?;
-    let bytes = fetch(reader, &source)?;
-    write_file(path, &bytes)?;
-    pk_cli_documents::emit(
-        &SavedDocument::from_document(&doc, path.display().to_string(), bytes.len() as u64),
-        json,
-    );
+    let bytes = fetch(reader, &source).map_err(FetchError::into_error)?;
+    if output == Some(Path::new("-")) {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&bytes)
+            .and_then(|_| out.flush())
+            .map_err(|e| CliError::Other(format!("writing to stdout: {e}")))?;
+        return Ok(());
+    }
+    let path: PathBuf = match output {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(doc.file.clone().unwrap_or_else(|| file_name(&doc.id, None, None))),
+    };
+    crate::fsutil::write_private(&path, &bytes)?;
+    pk_cli_documents::emit(&saved(&doc, &path, bytes.len()), json);
     Ok(())
+}
+
+/// What was written: `file` the leaf of the path, as documents/v1 says.
+fn saved(doc: &Document, path: &Path, bytes: usize) -> SavedDocument {
+    let mut s = SavedDocument::from_document(doc, path.display().to_string(), bytes as u64);
+    s.file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+    s
 }
 
 fn download_all(reader: &mut Reader, dir: &Path, json: bool) -> Result<(), CliError> {
-    if dir.exists() && !dir.is_dir() {
-        return Err(CliError::Usage(format!(
-            "--all saves into a directory; {} is a file",
-            dir.display()
-        )));
-    }
     crate::fsutil::create_private_dir(dir)?;
-    let mut saved = Vec::new();
+    let mut done = Vec::new();
     let mut skipped = Vec::new();
-    for (doc, source) in listed(reader, &RangeArgs::default())? {
+    for (doc, source) in listed(reader, &RangeArgs::default())?.0 {
         match fetch(reader, &source) {
             Ok(bytes) => {
-                let path = dir.join(file_name(&doc));
-                write_file(&path, &bytes)?;
-                saved.push(SavedDocument::from_document(
-                    &doc,
-                    path.display().to_string(),
-                    bytes.len() as u64,
-                ));
+                let path = dir.join(doc.file.clone().unwrap_or_else(|| file_name(&doc.id, None, None)));
+                crate::fsutil::write_private(&path, &bytes)?;
+                done.push(saved(&doc, &path, bytes.len()));
             }
-            Err(e) if e.is_auth() => return Err(e),
-            Err(e) => skipped
-                .push(SkippedDocument::new(doc.id.clone(), e.message()).with_code(pk_cli_documents::SKIP_UPSTREAM)),
+            Err(e) if e.error().is_auth() => return Err(e.into_error()),
+            Err(e) => {
+                let code = e.code();
+                skipped.push(SkippedDocument::new(doc.id.clone(), e.error().message()).with_code(code));
+            }
         }
     }
     pk_cli_documents::emit(
-        &DownloadBatch::new(dir.display().to_string(), saved).with_skipped(skipped),
+        &DownloadBatch::new(dir.display().to_string(), done).with_skipped(skipped),
         json,
     );
     Ok(())
-}
-
-/// `<date>-<id>.<ext>`: unique by id, sorted by date.
-fn file_name(doc: &Document) -> String {
-    let ext = doc
-        .file
-        .as_deref()
-        .and_then(|f| f.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| "bin".into());
-    let stem = match &doc.date {
-        Some(d) => format!("{d}-{}", doc.id),
-        None => doc.id.clone(),
-    };
-    format!("{}.{ext}", fs_safe(&stem))
-}
-
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    crate::fsutil::write_private(path, bytes)
 }

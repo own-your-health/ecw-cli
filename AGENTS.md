@@ -15,6 +15,8 @@ patient portal, for medrec (`medrec import --from ecw`). Rust, on cli-common
 | `src/portal.rs` | The portal client: sign-in handshake, cookies, signed-out detection |
 | `src/auth.rs` | `auth *`, and `Reader`: reads that sign in again when a session ends |
 | `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
+| `src/records.rs` | The health record and document requests, their parsing, the patient id, and the FHIR records stream |
+| `src/read.rs` | `patients list`, `records export`, `documents list\|download` |
 | `docs/api.md` | Every request, how it was learned, and the traps |
 
 ## Medical data rules

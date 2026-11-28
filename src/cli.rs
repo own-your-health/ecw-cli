@@ -198,7 +198,10 @@ pub enum PatientsCmd {
 pub enum RecordsCmd {
     /// The health record (C-CDA) and every document the practice published
     /// to the portal, each a DocumentReference with its Binary, as
-    /// records-stream/v1 on stdout (what `medrec import --from ecw` reads).
+    /// records-stream/v1: on stdout with --ndjson (what `medrec import
+    /// --from ecw` reads), or to DIR/records.ndjson with -o (test servers
+    /// only). Downloading a document marks it read on the portal, as the
+    /// portal's own download does.
     Export(ExportArgs),
 }
 
@@ -210,9 +213,17 @@ pub struct ExportArgs {
     /// patient, so this only checks it.
     #[arg(long, value_name = "ID")]
     pub patient: Option<String>,
-    /// Write the stream to stdout. Required: the stream is the only output.
-    #[arg(long, required = true)]
+    /// Only published documents dated on or after this day (YYYY-MM-DD).
+    /// The health record is always written: it is the record as of today.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub since: Option<String>,
+    /// Write the stream to stdout.
+    #[arg(long, conflicts_with = "output", required_unless_present = "output")]
     pub ndjson: bool,
+    /// Write the stream to DIR/records.ndjson instead (records-export/v1 on
+    /// stdout). For test servers only: real records go straight into medrec.
+    #[arg(short, long, value_name = "DIR")]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -226,9 +237,11 @@ pub enum DocumentsCmd {
         #[command(flatten)]
         range: pk_cli_documents::RangeArgs,
     },
-    /// Save one document (`documents download <ID> -o <PATH>`) or every one
-    /// (`--all -o <DIR>`). Opening a document marks it read on the portal,
-    /// as the portal's own download does.
+    /// Save one document (`documents download <ID> [-o <PATH>]`, `-o -`
+    /// for stdout, without -o its own name in the current directory) or
+    /// every one (`--all [-o <DIR>]`). Downloading a published document
+    /// marks it read on the portal, as the portal's own download does.
+    #[command(visible_alias = "get")]
     Download {
         #[command(flatten)]
         org: OrgArg,
@@ -238,9 +251,9 @@ pub enum DocumentsCmd {
         /// Every document, into the directory -o names.
         #[arg(long)]
         all: bool,
-        /// The file (one document) or the directory (--all).
+        /// The file (one document; `-` for stdout) or the directory (--all).
         #[arg(short, long, value_name = "PATH")]
-        output: PathBuf,
+        output: Option<PathBuf>,
     },
 }
 

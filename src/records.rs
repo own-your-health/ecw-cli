@@ -10,6 +10,7 @@ use pk_cli_core::CliError;
 use pk_med_records::dto::{kind, method, relationship};
 use pk_med_records::{Finished, Header, Organization, PatientContext, RawResource, RecordsWriter, Skip, Source};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::auth::Reader;
 use crate::cli::BIN;
@@ -37,19 +38,47 @@ pub const DOC_FILE: &str = "/ftpdataservlet";
 
 /// Rows asked for per page of the documents grid (the page asks for 10).
 const ROWS: u32 = 100;
-/// Pages read at most, so a grid that never says it is done still ends.
+/// Pages read at most. A grid with more is an error, not a short list.
 const MAX_PAGES: u32 = 50;
 
 /// The id of the health record's DocumentReference and Binary: one per
 /// patient and practice, so a new export replaces the last.
 pub const CCDA_ID: &str = "ccda";
+/// The health record's name and category, in the stream and in
+/// `documents list` alike.
+pub const CCDA_NAME: &str = "Health record (C-CDA)";
+pub const CCDA_CATEGORY: &str = "health record";
+/// The category of a published document the portal gives no type.
+pub const DOC_CATEGORY: &str = "document";
 /// LOINC 34133-9, "Summary of episode note": the C-CDA CCD's document type.
 const CCD_LOINC: &str = "34133-9";
 
+/// `meta.source` and `meta.tag` on every resource ecw maps (health-records/v1
+/// §1.4).
+pub const META_SOURCE: &str = "ecw:portal";
+pub const TAG_SYSTEM: &str = "https://github.com/own-your-health/ecw-cli/fhir/tag";
+pub const TAG_MAPPED: &str = "mapped-from-patient-portal";
+/// The portal's document id, as the DocumentReference's identifier.
+pub const DOCID_SYSTEM: &str = "https://github.com/own-your-health/ecw-cli/fhir/portal-docid";
+
 // ------------------------------------------------------------ the C-CDA
 
-/// The health record: the render step, then the document.
+/// An empty health record download: the steps did not all run on one
+/// session.
+const EMPTY_RECORD: pk_cli_core::Reason = pk_cli_core::Reason::Provider("empty_health_record");
+
+/// The health record: the page's three steps. They share state on the
+/// session, so a session that ends partway runs all three again on the new
+/// one, once.
 pub fn fetch_ccda(reader: &mut Reader) -> Result<Vec<u8>, CliError> {
+    let attempts_before = reader.sign_in_attempts();
+    match ccda_steps(reader) {
+        Err(e) if e.reason() == Some(EMPTY_RECORD) && reader.sign_in_attempts() > attempts_before => ccda_steps(reader),
+        other => other,
+    }
+}
+
+fn ccda_steps(reader: &mut Reader) -> Result<Vec<u8>, CliError> {
     let requested = reader.post_from(RECORD_PAGE, REQUEST, REQUEST_BODY)?;
     match requested.text().trim() {
         "-999" => {
@@ -84,12 +113,17 @@ pub fn fetch_ccda(reader: &mut Reader) -> Result<Vec<u8>, CliError> {
             doc.status
         )));
     }
-    if !is_ccda(&doc.body) {
+    if doc.body.is_empty() {
+        return Err(CliError::Upstream("the portal's health record download was empty".into())
+            .because(EMPTY_RECORD)
+            .with_remedy("docs/api.md, \"The health record\": the download is empty until the request and render steps ran on the same session"));
+    }
+    if !is_ccda(&doc.body) || pk_cli_documents::verify_download(&doc.body, Some("xml")).is_err() {
         return Err(CliError::Upstream(format!(
             "the portal's health record is not a C-CDA document ({} bytes)",
             doc.body.len()
         ))
-        .with_remedy("docs/api.md, \"Reading\"; the portal may need its health record page opened first"));
+        .with_remedy("docs/api.md, \"The health record\", has the answer this ecw expects"));
     }
     Ok(doc.body)
 }
@@ -100,9 +134,9 @@ pub fn is_ccda(bytes: &[u8]) -> bool {
     head.contains("<ClinicalDocument")
 }
 
-/// The patient's id in the C-CDA: `recordTarget/patientRole/id`'s first
-/// `extension`, the practice's own id for the patient.
-pub fn ccda_patient_id(xml: &str) -> Option<String> {
+/// The patient's identifier in the C-CDA: `recordTarget/patientRole`'s
+/// first `id` with an `extension`, as `(root, extension)`.
+pub fn ccda_patient_identifier(xml: &str) -> Option<(String, String)> {
     let role = xml.find("<patientRole")?;
     let rest = &xml[role..];
     let end = rest.find("</patientRole>").unwrap_or(rest.len());
@@ -112,23 +146,47 @@ pub fn ccda_patient_id(xml: &str) -> Option<String> {
         let tag_start = at + i;
         let tag_end = rest[tag_start..].find('>').map(|e| tag_start + e)?;
         let tag = &rest[tag_start..tag_end];
-        if let Some(ext) = attr(tag, "extension") {
-            let ext = ext.trim();
-            if !ext.is_empty() {
-                return Some(ext.to_string());
-            }
+        if let Some(ext) = attr(tag, "extension")
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+        {
+            return Some((attr(tag, "root").unwrap_or_default().trim().to_string(), ext));
         }
         at = tag_end;
     }
     None
 }
 
+/// The patient's id: `e` and the first 24 hex digits of SHA-256 over the
+/// portal and the C-CDA's patient identifier, each written with its
+/// length. A practice's ids repeat across practices, so the portal is part
+/// of it (health-records/v1 §1.3). Persisted identity: never change it.
+pub fn patient_id(portal: &str, root: &str, extension: &str) -> String {
+    let mut h = Sha256::new();
+    for part in ["ecw-patient", portal, root, extension] {
+        h.update(format!("{}:", part.len()));
+        h.update(part.as_bytes());
+    }
+    let digest = h.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("e{}", &hex[..24])
+}
+
 /// The C-CDA's `effectiveTime` as `YYYY-MM-DD`, when it has one.
 pub fn ccda_date(xml: &str) -> Option<String> {
-    let head = &xml[..xml.len().min(20_000)];
+    let head = &xml[..floor_char_boundary(xml, 20_000)];
     let at = head.find("<effectiveTime")?;
     let tag_end = head[at..].find('>')? + at;
     hl7_date(&attr(&head[at..tag_end], "value")?)
+}
+
+/// The largest char boundary at or below `at`.
+fn floor_char_boundary(s: &str, at: usize) -> usize {
+    let mut end = s.len().min(at);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
@@ -178,7 +236,8 @@ pub struct PortalDoc {
 
 impl PortalDoc {
     /// The stable FHIR id: `doc-` and the portal's id when it is a FHIR id's
-    /// characters, otherwise a hash of it.
+    /// characters, otherwise a hash of it (or, with no id, of the stored
+    /// file's folder and name).
     pub fn id(&self) -> String {
         let ok = !self.docid.is_empty()
             && self.docid.len() <= 59
@@ -187,15 +246,32 @@ impl PortalDoc {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
         if ok {
-            format!("doc-{}", self.docid)
-        } else {
-            format!("doc-{:016x}", fnv1a(self.docid.as_bytes()))
+            return format!("doc-{}", self.docid);
         }
+        let key = if self.docid.is_empty() {
+            format!("{}:{}/{}", self.path.len(), self.path, self.docname)
+        } else {
+            self.docid.clone()
+        };
+        let digest = Sha256::digest(key.as_bytes());
+        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        format!("doc-{hex}")
     }
 
     /// The published date as `YYYY-MM-DD`.
     pub fn date(&self) -> Option<String> {
         us_date(&self.published)
+    }
+
+    /// The category: the portal's type, or [`DOC_CATEGORY`].
+    pub fn category(&self) -> String {
+        self.kind.clone().unwrap_or_else(|| DOC_CATEGORY.into())
+    }
+
+    /// The type the stored file's name declares (its extension), for
+    /// `verify_download`.
+    pub fn declared_type(&self) -> Option<String> {
+        extension(&self.docname)
     }
 
     /// The file's query on [`DOC_FILE`], as the page's `downloadMedFile`
@@ -210,6 +286,13 @@ impl PortalDoc {
             .append_pair("customName", &self.name);
         q.finish()
     }
+}
+
+/// A file name's extension, lowercase, when it looks like one.
+pub fn extension(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// The documents grid's columns, in the page's `colModel` order, for an
@@ -228,7 +311,7 @@ const COLUMNS: [&str; 11] = [
     "mobileView",
 ];
 
-/// Every document the portal lists, newest first as the portal sorts them.
+/// Every document the portal lists.
 pub fn list_documents(reader: &mut Reader) -> Result<Vec<PortalDoc>, CliError> {
     let mut all = Vec::new();
     let mut page = 1;
@@ -244,27 +327,49 @@ pub fn list_documents(reader: &mut Reader) -> Result<Vec<PortalDoc>, CliError> {
                 answer.status
             )));
         }
-        let (rows, total) = parse_grid(&answer.text())?;
-        let n = rows.len();
-        all.extend(rows);
-        if n == 0 || page >= total.unwrap_or(1) || page >= MAX_PAGES {
+        let grid = parse_grid(&answer.text())?;
+        let n = grid.rows.len();
+        all.extend(grid.rows);
+        let more = match grid.total {
+            Some(total) => page < total,
+            None => n as u32 >= ROWS,
+        };
+        if n == 0 || !more {
             break;
+        }
+        if page >= MAX_PAGES {
+            return Err(CliError::Upstream(format!(
+                "the portal's document list runs past {MAX_PAGES} pages of {ROWS}; ecw stops rather than export part of it"
+            )));
         }
         page += 1;
     }
     Ok(all)
 }
 
-/// A documents-grid answer: its rows and its page count (`total`).
-pub fn parse_grid(text: &str) -> Result<(Vec<PortalDoc>, Option<u32>), CliError> {
+/// One page of the documents grid.
+#[derive(Debug)]
+pub struct Grid {
+    pub rows: Vec<PortalDoc>,
+    /// The page count (`total`), when the answer says.
+    pub total: Option<u32>,
+}
+
+/// A documents-grid answer. A row ecw cannot read is an error: a list with
+/// rows left out would look complete.
+pub fn parse_grid(text: &str) -> Result<Grid, CliError> {
     let v: Value = serde_json::from_str(text.trim()).map_err(|_| {
         CliError::Upstream("the portal's document list is not JSON".into())
-            .with_remedy("docs/api.md, \"Reading\", has the answer this ecw expects")
+            .with_remedy("docs/api.md, \"Documents\", has the answer this ecw expects")
     })?;
+    let total = v.get("total").and_then(number).map(|n| n as u32);
     let rows = match v.get("rows") {
         Some(Value::Array(rows)) => rows,
         Some(Value::Null) | None if v.get("records").is_some() || v.get("total").is_some() => {
-            return Ok((Vec::new(), Some(0)))
+            return Ok(Grid {
+                rows: Vec::new(),
+                total,
+            })
         }
         _ => {
             let keys: Vec<&str> = v
@@ -277,9 +382,17 @@ pub fn parse_grid(text: &str) -> Result<(Vec<PortalDoc>, Option<u32>), CliError>
             )));
         }
     };
-    let total = v.get("total").and_then(number).map(|n| n as u32);
-    let docs = rows.iter().filter_map(row_doc).collect();
-    Ok((docs, total))
+    let mut docs = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        docs.push(row_doc(row).ok_or_else(|| {
+            CliError::Upstream(format!(
+                "row {} of the portal's document list has neither a document id nor a file name",
+                i + 1
+            ))
+            .with_remedy("docs/api.md, \"Documents\", has the columns this ecw reads")
+        })?);
+    }
+    Ok(Grid { rows: docs, total })
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -339,26 +452,54 @@ pub fn us_date(s: &str) -> Option<String> {
         .then(|| format!("{y:04}-{m:02}-{day:02}"))
 }
 
-/// One document's file and its type.
-pub fn fetch_document(reader: &mut Reader, doc: &PortalDoc) -> Result<(Vec<u8>, String), CliError> {
-    let answer = reader.get(&format!("{DOC_FILE}?{}", doc.file_query()))?;
+/// Why a document did not download.
+#[derive(Debug)]
+pub enum FetchError {
+    /// The bytes came but are not the file its name declares.
+    Verify(CliError),
+    /// The portal or the network failed, or the session did.
+    Other(CliError),
+}
+
+impl FetchError {
+    pub fn error(&self) -> &CliError {
+        match self {
+            FetchError::Verify(e) | FetchError::Other(e) => e,
+        }
+    }
+
+    pub fn into_error(self) -> CliError {
+        match self {
+            FetchError::Verify(e) | FetchError::Other(e) => e,
+        }
+    }
+
+    /// The documents/v1 skip code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            FetchError::Verify(_) => pk_cli_documents::SKIP_VERIFY_FAILED,
+            FetchError::Other(_) => pk_cli_documents::SKIP_UPSTREAM,
+        }
+    }
+}
+
+/// One document's file and its type, checked against the type its name
+/// declares (or, with none, the type its bytes show).
+pub fn fetch_document(reader: &mut Reader, doc: &PortalDoc) -> Result<(Vec<u8>, String), FetchError> {
+    let answer = reader
+        .get(&format!("{DOC_FILE}?{}", doc.file_query()))
+        .map_err(FetchError::Other)?;
     if answer.status != 200 {
-        return Err(CliError::Upstream(format!(
+        return Err(FetchError::Other(CliError::Upstream(format!(
             "the portal answered {} for a document",
             answer.status
-        )));
+        ))));
     }
-    if answer.body.is_empty() {
-        return Err(CliError::Upstream(
-            "the portal sent an empty file for a document".into(),
-        ));
-    }
+    let declared = doc
+        .declared_type()
+        .or_else(|| pk_cli_documents::sniff(&answer.body).map(str::to_string));
+    pk_cli_documents::verify_download(&answer.body, declared.as_deref()).map_err(FetchError::Verify)?;
     let ct = content_type(answer.content_type.as_deref(), &answer.body, &doc.docname);
-    if ct == "text/html" {
-        return Err(CliError::Upstream(
-            "the portal answered a document with a web page, not its file".into(),
-        ));
-    }
     Ok((answer.body, ct))
 }
 
@@ -374,18 +515,16 @@ pub fn content_type(header: Option<&str>, bytes: &[u8], name: &str) -> String {
     {
         return h;
     }
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+    match extension(name).unwrap_or_default().as_str() {
         "pdf" => "application/pdf",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "tif" | "tiff" => "image/tiff",
         "gif" => "image/gif",
+        "heic" | "heif" => "image/heic",
         "xml" => "application/xml",
         "txt" => "text/plain",
+        "csv" => "text/csv",
         "htm" | "html" => "text/html",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -406,20 +545,8 @@ fn sniff(b: &[u8]) -> Option<&'static str> {
     } else if b.starts_with(b"GIF8") {
         Some("image/gif")
     } else {
-        let head = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
-        let head = head.trim_start();
-        if head.starts_with("<!doctype html") || head.starts_with("<html") {
-            Some("text/html")
-        } else {
-            None
-        }
+        None
     }
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
 }
 
 // ------------------------------------------------------------ FHIR
@@ -440,12 +567,26 @@ pub fn organization(org_name: &str, org: &Org, practice_name: Option<&str>) -> O
     }
 }
 
-pub fn organization_resource(o: &Organization) -> Value {
+/// `meta` for a mapped resource current at `last_updated` (an instant).
+fn meta(last_updated: &str) -> Value {
+    json!({
+        "lastUpdated": last_updated,
+        "source": META_SOURCE,
+        "tag": [{"system": TAG_SYSTEM, "code": TAG_MAPPED, "display": "Mapped by ecw from an eClinicalWorks patient portal"}],
+    })
+}
+
+/// A calendar day as the instant §1.4 dates a document by: its start, UTC.
+pub fn day_instant(day: &str) -> String {
+    format!("{day}T00:00:00Z")
+}
+
+pub fn organization_resource(o: &Organization, pulled_at: &str) -> Value {
     json!({
         "resourceType": "Organization",
         "id": o.id,
+        "meta": meta(pulled_at),
         "name": o.name,
-        "endpoint": [],
         "telecom": [{"system": "url", "value": o.fhir_base}],
     })
 }
@@ -466,38 +607,49 @@ pub fn context(patient_id: &str, org_id: &str) -> PatientContext {
 
 /// The Patient as the stream names it: its id only. The person's details
 /// are in the C-CDA, which the store keeps whole.
-pub fn patient_resource(patient_id: &str, org_id: &str) -> Value {
+pub fn patient_resource(patient_id: &str, org_id: &str, pulled_at: &str) -> Value {
     json!({
         "resourceType": "Patient",
         "id": patient_id,
+        "meta": meta(pulled_at),
         "managingOrganization": {"reference": format!("Organization/{org_id}")},
     })
 }
 
-pub fn binary(id: &str, content_type: &str, bytes: &[u8]) -> Value {
+pub fn binary(id: &str, content_type: &str, bytes: &[u8], last_updated: &str) -> Value {
     json!({
         "resourceType": "Binary",
         "id": id,
+        "meta": meta(last_updated),
         "contentType": content_type,
         "data": base64::engine::general_purpose::STANDARD.encode(bytes),
     })
 }
 
+/// When a document's content was current: its own date, or the pull's.
+pub fn document_time(date: Option<&str>, pulled_at: &str) -> String {
+    date.map(day_instant).unwrap_or_else(|| pulled_at.to_string())
+}
+
 /// The health record's DocumentReference.
-pub fn ccda_reference(patient_id: &str, org_id: &str, date: Option<&str>, size: usize) -> Value {
+pub fn ccda_reference(patient_id: &str, org_id: &str, date: Option<&str>, size: usize, pulled_at: &str) -> Value {
     let mut d = json!({
         "resourceType": "DocumentReference",
         "id": CCDA_ID,
+        "meta": meta(&document_time(date, pulled_at)),
         "status": "current",
         "type": {
             "coding": [{"system": "http://loinc.org", "code": CCD_LOINC, "display": "Summary of episode note"}],
-            "text": "Health record (C-CDA)",
+            "text": CCDA_NAME,
         },
-        "category": [{"coding": [{
-            "system": "http://hl7.org/fhir/us/core/CodeSystem/us-core-documentreference-category",
-            "code": "clinical-note",
-            "display": "Clinical Note",
-        }]}],
+        "category": [{
+            "coding": [{
+                "system": "http://hl7.org/fhir/us/core/CodeSystem/us-core-documentreference-category",
+                "code": "clinical-note",
+                "display": "Clinical Note",
+            }],
+            "text": CCDA_CATEGORY,
+        }],
         "subject": {"reference": format!("Patient/{patient_id}")},
         "custodian": {"reference": format!("Organization/{org_id}")},
         "description": "Health record from the practice's patient portal",
@@ -506,7 +658,7 @@ pub fn ccda_reference(patient_id: &str, org_id: &str, date: Option<&str>, size: 
                 "contentType": "application/xml",
                 "url": format!("Binary/{CCDA_ID}"),
                 "size": size,
-                "title": "Health record (C-CDA)",
+                "title": CCDA_NAME,
             },
             "format": {
                 "system": "http://ihe.net/fhir/ihe.formatcode.fhir/CodeSystem/formatcode",
@@ -515,6 +667,7 @@ pub fn ccda_reference(patient_id: &str, org_id: &str, date: Option<&str>, size: 
         }],
     });
     if let Some(day) = date {
+        d["date"] = json!(day_instant(day));
         d["context"] = json!({"period": {"start": day}});
         d["content"][0]["attachment"]["creation"] = json!(day);
     }
@@ -522,15 +675,24 @@ pub fn ccda_reference(patient_id: &str, org_id: &str, date: Option<&str>, size: 
 }
 
 /// A published document's DocumentReference.
-pub fn document_reference(doc: &PortalDoc, patient_id: &str, org_id: &str, content_type: &str, size: usize) -> Value {
+pub fn document_reference(
+    doc: &PortalDoc,
+    patient_id: &str,
+    org_id: &str,
+    content_type: &str,
+    size: usize,
+    pulled_at: &str,
+) -> Value {
     let id = doc.id();
-    let type_text = doc.kind.clone().unwrap_or_else(|| "Document".into());
+    let date = doc.date();
+    let category = doc.category();
     let mut d = json!({
         "resourceType": "DocumentReference",
         "id": id,
-        "identifier": [{"system": "urn:ecw:portal:docid", "value": doc.docid}],
+        "meta": meta(&document_time(date.as_deref(), pulled_at)),
         "status": "current",
-        "type": {"text": type_text},
+        "type": {"text": category},
+        "category": [{"text": category}],
         "subject": {"reference": format!("Patient/{patient_id}")},
         "custodian": {"reference": format!("Organization/{org_id}")},
         "description": doc.name,
@@ -541,7 +703,11 @@ pub fn document_reference(doc: &PortalDoc, patient_id: &str, org_id: &str, conte
             "title": doc.name,
         }}],
     });
-    if let Some(day) = doc.date() {
+    if !doc.docid.is_empty() {
+        d["identifier"] = json!([{"system": DOCID_SYSTEM, "value": doc.docid}]);
+    }
+    if let Some(day) = &date {
+        d["date"] = json!(day_instant(day));
         d["context"] = json!({"period": {"start": day}});
         d["content"][0]["attachment"]["creation"] = json!(day);
     }
@@ -550,7 +716,7 @@ pub fn document_reference(doc: &PortalDoc, patient_id: &str, org_id: &str, conte
 
 // ------------------------------------------------------------ export
 
-/// What `records export` reads, before anything reaches the output: the
+/// What `records export` reads before anything reaches the output: the
 /// health record and the patient it names.
 pub struct Pulled {
     pub ccda: Vec<u8>,
@@ -561,109 +727,117 @@ pub struct Pulled {
 /// The health record, the patient's id from it, and the practice's name
 /// from the dashboard. Nothing is written yet, so a failure here is an
 /// ordinary error.
-pub fn pull(reader: &mut Reader, home: Option<&str>) -> Result<Pulled, CliError> {
+pub fn pull(reader: &mut Reader, org: &Org, home: Option<&str>) -> Result<Pulled, CliError> {
     let practice_name = match home {
         Some(h) => crate::orgs::page_facts(&reader.get(h)?.text()).practice_name,
         None => None,
     };
     let ccda = fetch_ccda(reader)?;
     let xml = String::from_utf8_lossy(&ccda);
-    let patient_id = ccda_patient_id(&xml)
-        .map(|id| fhir_id(&id))
+    let (root, ext) = ccda_patient_identifier(&xml)
         .ok_or_else(|| CliError::Upstream("the portal's health record names no patient id".into()))?;
     Ok(Pulled {
+        patient_id: patient_id(&org.portal.url(""), &root, &ext),
         ccda,
-        patient_id,
         practice_name,
     })
 }
 
-/// A FHIR id from the portal's patient id: kept when it is one, otherwise a
-/// hash of it.
-pub fn fhir_id(raw: &str) -> String {
-    let ok =
-        !raw.is_empty() && raw.len() <= 64 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-    if ok {
-        raw.to_string()
-    } else {
-        format!("p{:016x}", fnv1a(raw.as_bytes()))
-    }
-}
-
 /// The stream header.
-pub fn header(org: &Organization, patient_id: &str) -> Header {
+pub fn header(org: &Organization, patient_id: &str, since: Option<&str>, pulled_at: &str) -> Header {
     let mut h = Header::new(
         Source::new(BIN, env!("CARGO_PKG_VERSION")),
         org.clone(),
         context(patient_id, &org.id),
-        crate::time::now_rfc3339(),
+        pulled_at,
     );
     h.method = Some(method::PORTAL.into());
+    if let Some(s) = since {
+        h.since = Some(s.into());
+        // The practice and the patient have no date; the health record is
+        // the record as of today, so it is always written.
+        h.since_unbounded = vec!["Organization".into(), "Patient".into()];
+    }
     h
 }
 
-/// `records export --ndjson`: the stream on `out`. The health record is
-/// read before the header; once the header is out, a failure ends the
-/// stream with an incomplete trailer, and one document that will not
-/// download is a skip.
+/// `records export`: the stream on `out`. The health record is read before
+/// the header; once the header is out, a failure ends the stream with an
+/// incomplete trailer, and one document that will not download is a skip.
+/// `since` bounds the published documents by their published date.
 pub fn export<W: Write>(
     reader: &mut Reader,
     org_name: &str,
     org: &Org,
-    home: Option<&str>,
     patient: Option<&str>,
+    since: Option<&str>,
     out: W,
 ) -> Result<Finished, CliError> {
-    let pulled = pull(reader, home)?;
+    let home = reader.home();
+    let pulled = pull(reader, org, home.as_deref())?;
     if let Some(given) = patient.map(str::trim).filter(|p| !p.is_empty()) {
         if given != pulled.patient_id {
-            return Err(CliError::NotFound(format!(
-                "no patient `{given}` at this login: a portal login is one patient"
-            ))
+            return Err(CliError::NotFound(
+                "`--patient` is not this login's patient: a portal login is one patient".into(),
+            )
             .with_remedy(format!(
                 "`{BIN} patients list --profile <NAME> --org <PRACTICE>` shows its id"
             )));
         }
     }
+    let pulled_at = crate::time::now_rfc3339();
     let o = organization(org_name, org, pulled.practice_name.as_deref());
     let pid = pulled.patient_id.clone();
-    let mut w = RecordsWriter::start(out, &header(&o, &pid))?;
+    let mut w = RecordsWriter::start(out, &header(&o, &pid, since, &pulled_at))?;
     let result = (|| -> Result<(), CliError> {
-        w.resource(&RawResource::from_value(&organization_resource(&o))?)?;
-        w.resource(&RawResource::from_value(&patient_resource(&pid, &o.id))?)?;
+        w.resource(&RawResource::from_value(&organization_resource(&o, &pulled_at))?)?;
+        w.resource(&RawResource::from_value(&patient_resource(&pid, &o.id, &pulled_at))?)?;
         let xml = String::from_utf8_lossy(&pulled.ccda);
         let date = ccda_date(&xml);
+        let at = document_time(date.as_deref(), &pulled_at);
         w.resource(&RawResource::from_value(&ccda_reference(
             &pid,
             &o.id,
             date.as_deref(),
             pulled.ccda.len(),
+            &pulled_at,
         ))?)?;
         w.resource(&RawResource::from_value(&binary(
             CCDA_ID,
             "application/xml",
             &pulled.ccda,
+            &at,
         ))?)?;
         for doc in list_documents(reader)? {
+            if let (Some(s), Some(d)) = (since, doc.date()) {
+                if d.as_str() < s {
+                    continue;
+                }
+            }
             match fetch_document(reader, &doc) {
                 Ok((bytes, ct)) => {
+                    let at = document_time(doc.date().as_deref(), &pulled_at);
                     w.resource(&RawResource::from_value(&document_reference(
                         &doc,
                         &pid,
                         &o.id,
                         &ct,
                         bytes.len(),
+                        &pulled_at,
                     ))?)?;
-                    w.resource(&RawResource::from_value(&binary(&doc.id(), &ct, &bytes))?)?;
+                    w.resource(&RawResource::from_value(&binary(&doc.id(), &ct, &bytes, &at))?)?;
                 }
-                Err(e) if e.is_auth() => return Err(e),
-                Err(e) => w.skip(Skip::from_error("DocumentReference", &doc.id(), &e)),
+                Err(e) if e.error().is_auth() => return Err(e.into_error()),
+                Err(e) => {
+                    let code = e.code();
+                    w.skip(Skip::resource("DocumentReference", doc.id(), code, e.error().message()));
+                }
             }
         }
         Ok(())
     })();
     let finished = w.finish(crate::time::now_rfc3339(), result.as_ref().err())?;
-    result.map(|_| finished)
+    Ok(finished)
 }
 
 #[cfg(test)]
@@ -671,44 +845,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_patient_id_is_the_patient_roles_first_extension() {
+    fn the_patient_identifier_is_the_patient_roles_first_extension() {
         let xml = r#"<ClinicalDocument><recordTarget><patientRole>
             <id root="2.16.840.1.113883.4.1" nullFlavor="UNK"/>
             <id root="1.2.3" extension="E-0001"/>
             <id root="1.2.4" extension="E-0002"/>
             </patientRole></recordTarget></ClinicalDocument>"#;
-        assert_eq!(ccda_patient_id(xml).as_deref(), Some("E-0001"));
-        assert_eq!(ccda_patient_id("<ClinicalDocument/>"), None);
+        assert_eq!(ccda_patient_identifier(xml), Some(("1.2.3".into(), "E-0001".into())));
+        assert_eq!(ccda_patient_identifier("<ClinicalDocument/>"), None);
+    }
+
+    #[test]
+    fn the_patient_id_is_a_digest_of_the_portal_and_identifier() {
+        let a = patient_id("https://example.ecwcloud.com/portal1", "1.2.3", "E-0001");
+        assert!(a.starts_with('e') && a.len() == 25, "{a}");
+        assert!(!a.contains("E-0001"));
+        assert_eq!(a, patient_id("https://example.ecwcloud.com/portal1", "1.2.3", "E-0001"));
+        assert_ne!(a, patient_id("https://example.ecwcloud.com/portal2", "1.2.3", "E-0001"));
+        // Lengths keep the parts from running together.
+        assert_ne!(patient_id("p", "1.2", "3E"), patient_id("p", "1.23", "E"));
     }
 
     #[test]
     fn the_document_date_is_the_first_effective_time() {
-        let xml = r#"<ClinicalDocument><effectiveTime value="20200102030405-0000"/></ClinicalDocument>"#;
-        assert_eq!(ccda_date(xml).as_deref(), Some("2020-01-02"));
+        let xml = r#"<ClinicalDocument><effectiveTime value="11111111"/></ClinicalDocument>"#;
+        assert_eq!(ccda_date(xml).as_deref(), Some("1111-11-11"));
+    }
+
+    #[test]
+    fn a_long_record_with_wide_characters_does_not_split_one() {
+        // "é" is two bytes: put one across byte 20,000.
+        let mut xml = String::from("<ClinicalDocument><effectiveTime value=\"11111111\"/>");
+        while xml.len() < 19_999 {
+            xml.push('a');
+        }
+        xml.push_str("ééé</ClinicalDocument>");
+        assert!(!xml.is_char_boundary(20_000));
+        assert_eq!(ccda_date(&xml).as_deref(), Some("1111-11-11"));
     }
 
     #[test]
     fn grid_rows_read_as_cells_or_as_objects() {
         let cells = r#"{"page":"1","total":"2","records":"3","rows":[
             {"id":"1","cell":["11","<b>Example letter</b>","f.pdf","s-11.pdf","01/02/2020","","","/dir/a","Letter","1",""]}]}"#;
-        let (rows, total) = parse_grid(cells).unwrap();
-        assert_eq!(total, Some(2));
-        assert_eq!(rows[0].docid, "11");
-        assert_eq!(rows[0].name, "Example letter");
-        assert_eq!(rows[0].docname, "s-11.pdf");
-        assert_eq!(rows[0].path, "/dir/a");
-        assert_eq!(rows[0].kind.as_deref(), Some("Letter"));
-        assert_eq!(rows[0].date().as_deref(), Some("2020-01-02"));
+        let g = parse_grid(cells).unwrap();
+        assert_eq!(g.total, Some(2));
+        let r = &g.rows[0];
+        assert_eq!(
+            (r.docid.as_str(), r.name.as_str(), r.docname.as_str()),
+            ("11", "Example letter", "s-11.pdf")
+        );
+        assert_eq!(r.path, "/dir/a");
+        assert_eq!(r.category(), "Letter");
+        assert_eq!(r.date().as_deref(), Some("2020-01-02"));
 
         let objects = r#"{"total":1,"rows":[{"docid":12,"customname":"","docname":"s-12.jpg","publishDate":"12/31/2019 10:00 AM","path":"/d"}]}"#;
-        let (rows, _) = parse_grid(objects).unwrap();
-        assert_eq!(rows[0].docid, "12");
-        assert_eq!(rows[0].name, "s-12.jpg");
-        assert_eq!(rows[0].date().as_deref(), Some("2019-12-31"));
+        let g = parse_grid(objects).unwrap();
+        assert_eq!(g.rows[0].docid, "12");
+        assert_eq!(g.rows[0].name, "s-12.jpg");
+        assert_eq!(g.rows[0].category(), DOC_CATEGORY);
+        assert_eq!(g.rows[0].date().as_deref(), Some("2019-12-31"));
 
-        let (rows, _) = parse_grid(r#"{"total":0,"records":0,"rows":null}"#).unwrap();
-        assert!(rows.is_empty());
+        assert!(parse_grid(r#"{"total":0,"records":0,"rows":null}"#)
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(parse_grid(r#"{"rows":[]}"#).unwrap().rows.is_empty());
         assert!(parse_grid("<html>").is_err());
+    }
+
+    #[test]
+    fn a_row_ecw_cannot_read_is_an_error_not_a_shorter_list() {
+        let renamed = r#"{"total":1,"rows":[{"documentId":"1","fileName":"a.pdf"}]}"#;
+        assert!(parse_grid(renamed).is_err());
     }
 
     #[test]
@@ -718,14 +927,17 @@ mod tests {
             name: "n".into(),
             docname: "x.pdf".into(),
             published: String::new(),
-            path: String::new(),
+            path: "/p".into(),
             kind: None,
         };
         assert_eq!(d.id(), "doc-123");
         d.docid = "a/b==".into();
         assert!(d.id().starts_with("doc-") && d.id().len() == 20);
-        assert_eq!(fhir_id("E-1"), "E-1");
-        assert!(fhir_id("a b").starts_with('p'));
+        // With no portal id, the stored file names it, so two differ.
+        d.docid = String::new();
+        let one = d.id();
+        d.docname = "y.pdf".into();
+        assert_ne!(one, d.id());
     }
 
     #[test]
@@ -736,7 +948,6 @@ mod tests {
         );
         assert_eq!(content_type(Some("image/png; x"), b"????", "x"), "image/png");
         assert_eq!(content_type(None, b"????", "a.TIF"), "image/tiff");
-        assert_eq!(content_type(None, b"<!DOCTYPE html><html>", "a.pdf"), "text/html");
     }
 
     #[test]

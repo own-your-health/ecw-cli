@@ -112,9 +112,9 @@ practice is never picked for you.
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
 | `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |
 | `patients list` | The login's patient: the id its health record names (`patient-list/v1`) |
-| `records export --ndjson` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
+| `records export --ndjson [--since D]` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
 | `documents list` | The health record and the published documents, newest first (`document-list/v1`); `--since`, `--until`, `--limit` |
-| `documents download <ID> -o <FILE>`, `--all -o <DIR>` | Save one, or every one (`document-download/v1`, `document-download-batch/v1`) |
+| `documents download <ID> [-o <FILE>\|-]`, `--all [-o <DIR>]` | Save one (without `-o`, under its own name here; `-` for stdout), or every one (`document-download/v1`, `document-download-batch/v1`); alias `get` |
 | `api GET <PATH>` | One read on the portal as the profile; the answer as the portal sends it |
 | `config path\|show`, `info`, `completions`, `self-update` | As in every family CLI |
 

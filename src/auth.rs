@@ -44,6 +44,15 @@ pub fn root_of(org: &Org) -> Result<String, CliError> {
     Ok(org.portal.as_str().to_string())
 }
 
+/// Whether reads go to a test server (the hermetic override), where a
+/// plain file of records may be written.
+pub fn test_portal() -> bool {
+    session::hermetic()
+        && std::env::var(TEST_PORTAL_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
 // ----------------------------------------------------------------- login
 
 pub fn login(
@@ -218,8 +227,8 @@ pub struct Reader {
     login: Login,
     client: Client,
     quiet: bool,
-    /// Whether this run has signed in already: a second ended session in one
-    /// run is an error, not another sign-in.
+    /// Whether this run has tried a sign-in already: a second ended session
+    /// in one run is an error, not another sign-in.
     signed_in: bool,
 }
 
@@ -307,6 +316,11 @@ impl Reader {
         self.store.put(&self.profile, &self.org, &self.login)
     }
 
+    /// How many sign-ins this run has tried: 0 or 1.
+    pub fn sign_in_attempts(&self) -> u32 {
+        u32::from(self.signed_in)
+    }
+
     fn sign_in_again(&mut self) -> Result<(), CliError> {
         if self.signed_in {
             return Err(CliError::Auth("the portal ended the session twice in one run".into()));
@@ -314,6 +328,9 @@ impl Reader {
         if !self.quiet {
             eprintln!("the kept session has ended; signing in again");
         }
+        // Marked before the attempt: a failed sign-in, of any kind, is the
+        // run's one. Failed sign-ins count toward the portal's lock.
+        self.signed_in = true;
         let home = self
             .client
             .sign_in(&self.login.username, &self.login.password)
@@ -327,7 +344,6 @@ impl Reader {
                     e
                 }
             })?;
-        self.signed_in = true;
         self.login.home = Some(home);
         self.login.signed_in_at = Some(crate::time::now_rfc3339());
         Ok(())

@@ -96,9 +96,22 @@ steps; ecw runs them in its order:
 **Trap:** step 3 answers 200 with an empty body until steps 1 and 2 have run
 on the session. ecw requires a `<ClinicalDocument>` and stops otherwise.
 
-The patient's id is the C-CDA's `recordTarget/patientRole/id` with an
-`extension`: the practice's own id for the patient. It is the stream's
-`Patient.id`.
+**Trap:** the three steps share state on the session. If the session ends
+partway (a time-out, or a browser sign-in to the same account), ecw signs
+in again and the step it was on runs on a new session where the earlier
+steps never ran, so the download is empty. ecw then runs all three again,
+once, on the new session, without another sign-in.
+
+The patient's identifier is the C-CDA's `recordTarget/patientRole/id` with
+an `extension`: the practice's own id for the patient, with its `root`.
+ecw never emits it. The patient's id in the stream, `patients list` and
+`--patient` is derived from it (health-records/v1 §1.3): `e` and the first
+24 hex digits of SHA-256 over `ecw-patient`, the portal's root
+(`https://<host>/portal<N>`), the `root` and the `extension`, each written
+as its length, a colon and itself. A practice's ids repeat across
+practices, so the portal is part of it. It names the person at the
+practice, so every login that sees the same record gets the same id. This
+derivation is persisted identity: a change files every patient again.
 
 ### Documents
 
@@ -107,15 +120,21 @@ practice published to the portal in a grid:
 
 - `POST jsp/jspnew/dmportalJson.jsp`, body
   `_search=false&nd=<ms>&rows=<N>&page=<P>&sidx=&sord=desc` (jqGrid's).
-  Answers `{"page","total","records","rows":[{"id","cell":[…]}]}`, the cells
+  Answers `{"page","total","records","rows":[{"id","cell":[…]}]}` (`total`
+  is the page count; ecw reads every page, and with no `total` keeps going
+  while a page is full), the cells
   in the page's column order: `docid`, `customname` (the name shown),
   `filename`, `docname` (the stored file), `publishDate` (`MM/DD/YYYY`),
   two buttons, `path`, `type`, `documentread`, a mobile view. With no
   documents it answers `{"rows":[]}`. ecw reads either cells or named
-  fields.
+  fields, and a row with neither `docid` nor `docname` is an error rather
+  than a shorter list.
 - `GET ftpdataservlet?action=downloadDMPortal&dirpath=<path>&filename=<docname>&publishdate=<publishDate>&docid=<docid>&customName=<customname>`:
   the file. The page reloads the grid after a download, which marks the
-  document read (`documentread`): the one thing a read changes.
+  document read (`documentread`): the one thing a read changes. ecw checks
+  the bytes against the type the stored file's name declares
+  (`verify_download`); a 200 that is an error page is skipped as
+  `verify_failed`, a failed request as `upstream`.
 
 ## What ecw emits
 
@@ -124,12 +143,22 @@ practice published to the portal in a grid:
 | Resource | From |
 |---|---|
 | `Organization` `ecw-<org>` | the configured practice; its name from the dashboard's `strPracticeName` |
-| `Patient` | the C-CDA's patient id, nothing else: the record itself holds the details |
-| `DocumentReference` `ccda` and `Binary` `ccda` | the C-CDA: LOINC 34133-9, format `urn:hl7-org:sdwg:ccda-structuredBody:2.1`, dated by its `effectiveTime` |
-| `DocumentReference` and `Binary` `doc-<docid>` | each published document, dated by its publish date, typed by its file's bytes |
+| `Patient` | the derived id, nothing else: the record itself holds the details |
+| `DocumentReference` `ccda` and `Binary` `ccda` | the C-CDA: LOINC 34133-9, format `urn:hl7-org:sdwg:ccda-structuredBody:2.1`, `date` its `effectiveTime`'s day, category `health record` |
+| `DocumentReference` and `Binary` `doc-<docid>` | each published document: `date` its publish date, category the portal's type (`document` when none), typed by its file's bytes |
+
+Every resource carries `meta.source` `ecw:portal`, a `meta.tag`
+(`mapped-from-patient-portal`) and `meta.lastUpdated`. A document and its
+Binary are dated by the date the document carries (the C-CDA's
+`effectiveTime`, a published document's publish date), as that day at
+`00:00:00Z`. The Organization and Patient, and a document without a date,
+take the pull's time. `--since` bounds the published documents by publish
+date. The health record, the Organization and the Patient are always
+written; the header lists the last two in `since_unbounded`.
 
 A document the portal will not serve is a skip in the trailer, not a failed
-export.
+export. A sign-in that fails partway ends the export with an incomplete
+trailer: a run tries one sign-in at most.
 
 ## Traps
 

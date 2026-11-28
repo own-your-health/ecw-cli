@@ -3,11 +3,11 @@
   <templateId root="2.16.840.1.113883.10.20.22.1.2"/>
   <code code="34133-9" codeSystem="2.16.840.1.113883.6.1"/>
   <title>Synthetic health record</title>
-  <effectiveTime value="20200102030405+0000"/>
+  <effectiveTime value="11111111"/>
   <recordTarget>
     <patientRole>
       <id root="2.16.840.1.113883.4.1" nullFlavor="UNK"/>
-      <id root="1.3.6.1.4.1.0000" extension="E-0001"/>
+      <id root="2.999.1" extension="E-0001"/>
       <patient><name><given>Example</given><family>Person</family></name></patient>
     </patientRole>
   </recordTarget>

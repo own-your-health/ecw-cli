@@ -36,6 +36,12 @@ pub struct State {
     pub rendered: bool,
     /// `requestPHR.jsp` answers `corrupt`: no health record data.
     pub no_record: bool,
+    /// The next `renderPHR.jsp` ends the session instead of answering.
+    pub end_on_render: bool,
+    /// The first document file read ends the session, and every sign-in
+    /// after it fails with a server error.
+    pub end_on_file: bool,
+    pub sign_in_broken: bool,
 }
 
 pub struct Mock {
@@ -69,6 +75,14 @@ impl Mock {
 
     pub fn sign_ins(&self) -> usize {
         self.state.lock().unwrap().sign_ins
+    }
+
+    pub fn end_on_render(&self) {
+        self.state.lock().unwrap().end_on_render = true;
+    }
+
+    pub fn end_on_file(&self) {
+        self.state.lock().unwrap().end_on_file = true;
     }
 
     pub fn no_record(&self) {
@@ -209,6 +223,9 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
         }
         ("POST", "/portal1/jsp/100mp/login_otp.jsp") => {
             state.lock().unwrap().sign_ins += 1;
+            if state.lock().unwrap().sign_in_broken {
+                return respond(&mut stream, "500 Internal Server Error", &[], "");
+            }
             let good = req.form("nact").as_deref() == Some("1")
                 && req.form("token").as_deref() == Some("00000000-0000-0000-0000-000000aaaac3")
                 && req.form("loginUser").as_deref() == Some(USERNAME)
@@ -216,7 +233,12 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                 && req.form("pwdStore").is_none();
             if good {
                 let session = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
-                state.lock().unwrap().session = Some(session.clone());
+                {
+                    let mut s = state.lock().unwrap();
+                    s.session = Some(session.clone());
+                    s.requested = false;
+                    s.rendered = false;
+                }
                 respond(
                     &mut stream,
                     "302 Found",
@@ -262,6 +284,17 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                     drop(s);
                     respond(&mut stream, "200 OK", &[html], answer);
                 }
+                "/portal1/jsp/jspnew/renderPHR.jsp" if s.end_on_render => {
+                    s.end_on_render = false;
+                    s.session = None;
+                    drop(s);
+                    respond(
+                        &mut stream,
+                        "302 Found",
+                        &[("Location", "/portal1/jsp/100mp/login_otp.jsp".to_string())],
+                        "",
+                    );
+                }
                 "/portal1/jsp/jspnew/renderPHR.jsp" if req.body == "fromDate=&toDate=" => {
                     s.rendered = s.requested;
                     drop(s);
@@ -270,6 +303,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                 "/portal1/jsp/jspnew/dmportalJson.jsp" if req.form("page").as_deref() == Some("1") => {
                     drop(s);
                     respond(&mut stream, "200 OK", &[html], &fixture("documents.json"));
+                }
+                "/portal1/jsp/jspnew/dmportalJson.jsp" if req.form("page").as_deref() == Some("2") => {
+                    drop(s);
+                    respond(&mut stream, "200 OK", &[html], &fixture("documents-2.json"));
                 }
                 _ => {
                     drop(s);
@@ -290,8 +327,14 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             respond(&mut stream, "200 OK", &[octet], &body);
         }
         ("GET", "/portal1/ftpdataservlet") => {
-            let s = state.lock().unwrap();
-            let signed_in = s.session.is_some() && req.cookie("JSESSIONID") == s.session;
+            let mut s = state.lock().unwrap();
+            let mut signed_in = s.session.is_some() && req.cookie("JSESSIONID") == s.session;
+            if signed_in && s.end_on_file {
+                s.end_on_file = false;
+                s.session = None;
+                s.sign_in_broken = true;
+                signed_in = false;
+            }
             drop(s);
             let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
             let has = |kv: &str| query.split('&').any(|p| p == kv);
@@ -305,6 +348,9 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             } else if has("action=downloadDMPortal") && has("docid=101") && has("filename=s-101.pdf") {
                 let octet = ("Content-Type", "application/octet-stream".to_string());
                 respond(&mut stream, "200 OK", &[octet], "%PDF-1.4\n% synthetic\n%%EOF\n");
+            } else if has("docid=103") {
+                // A 200 that is an error page, under a PDF's name.
+                respond(&mut stream, "200 OK", &[html], "<html><body>Error</body></html>");
             } else {
                 respond(&mut stream, "500 Internal Server Error", &[], "");
             }

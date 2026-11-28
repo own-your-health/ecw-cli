@@ -119,6 +119,23 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
                 ctx.quiet(),
             )
         }
+        Command::Patients(_) | Command::Records(_) | Command::Documents(_) => {
+            let org_arg = match &cli.command {
+                Command::Patients(crate::cli::PatientsCmd::List(o)) => o,
+                Command::Records(crate::cli::RecordsCmd::Export(a)) => &a.org,
+                Command::Documents(crate::cli::DocumentsCmd::List { org, range }) => {
+                    range.validate()?;
+                    org
+                }
+                Command::Documents(crate::cli::DocumentsCmd::Download { org, .. }) => org,
+                _ => unreachable!("matched above"),
+            };
+            let cfg = ctx.config()?;
+            let profile = source::login_profile(cli, &cfg.profiles)?;
+            let (org_name, org) = orgs::resolve(org_arg.org.as_deref(), &cfg.orgs)?;
+            let mut reader = crate::auth::Reader::open(&profile, &org_name, org, ctx.quiet())?;
+            crate::read::run(&cli.command, &mut reader, &org_name, org, ctx.json(), ctx.quiet())
+        }
         Command::Profiles(cmd) => {
             source::no_profile(cli, "profiles")?;
             profiles_cmd(&ctx, cmd)
@@ -169,7 +186,15 @@ pub fn info() -> CliInfo {
                 "{BIN} auth login --profile <NAME> --org <PRACTICE> --username <NAME> --stdin"
             )),
         },
-        &["profiles", "orgs", "api", pk_med_records::LOGIN_PROFILES],
+        &[
+            "profiles",
+            "orgs",
+            "patients",
+            "records",
+            "documents",
+            "api",
+            pk_med_records::LOGIN_PROFILES,
+        ],
     )
     .with_profiles(PROFILES)
     .with_build(pk_cli_core::build_info!())

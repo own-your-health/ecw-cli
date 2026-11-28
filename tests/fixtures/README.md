@@ -11,7 +11,14 @@ shaped on a real person's records.
 - `portal/encreq.json`: the sign-in key exchange's answer, with an invented
   16-character key and IV.
 - `portal/home.html`: a signed-in page. Invented outright: it stands for any
-  page that is not the sign-in form.
+  page that is not the sign-in form, with the CSRF meta tag and practice
+  name signed-in pages carry.
+- `portal/ccda.xml`: a minimal C-CDA written for the tests: one invented
+  patient ("Example Person", id `E-0001`) and one section saying "no known
+  allergies". Not a scrubbed record: it has the elements ecw reads
+  (`recordTarget/patientRole/id`, `effectiveTime`) and nothing else.
+- `portal/documents.json`: the documents grid's answer with two invented
+  documents, an "Example letter" and an "Example image".
 
 The rules: field names, types and codes may follow the portal's contract;
 the values, and which items there are and in what order, are invented

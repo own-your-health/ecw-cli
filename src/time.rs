@@ -10,6 +10,14 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Now, in Unix milliseconds.
+pub fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
 /// Now, RFC 3339 UTC.
 pub fn now_rfc3339() -> String {
     rfc3339(now())

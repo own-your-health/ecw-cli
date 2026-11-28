@@ -48,6 +48,17 @@ pub enum Command {
     /// your own (org-list/v1).
     #[command(subcommand)]
     Orgs(OrgsCmd),
+    /// The patient a portal login is: its id in the practice's records
+    /// (patient-list/v1).
+    #[command(subcommand)]
+    Patients(PatientsCmd),
+    /// The patient's records as a records-stream/v1 NDJSON stream.
+    #[command(subcommand)]
+    Records(RecordsCmd),
+    /// The health record (C-CDA) and the documents the practice published
+    /// to the portal (documents/v1).
+    #[command(subcommand)]
+    Documents(DocumentsCmd),
     /// One read of the practice's portal as --profile and --org, printed as
     /// the portal answers it: `GET <PATH>` under the portal's address.
     /// Read-only: no other method is sent.
@@ -173,6 +184,64 @@ pub struct OrgAddArgs {
     /// The portal's sign-in page or its root.
     #[arg(long, value_name = "URL")]
     pub portal: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PatientsCmd {
+    /// The login's patient: the id the health record names. Reads the
+    /// health record to find it.
+    #[command(visible_alias = "ls")]
+    List(OrgArg),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RecordsCmd {
+    /// The health record (C-CDA) and every document the practice published
+    /// to the portal, each a DocumentReference with its Binary, as
+    /// records-stream/v1 on stdout (what `medrec import --from ecw` reads).
+    Export(ExportArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    pub org: OrgArg,
+    /// The patient, as `patients list` names it. A portal login is one
+    /// patient, so this only checks it.
+    #[arg(long, value_name = "ID")]
+    pub patient: Option<String>,
+    /// Write the stream to stdout. Required: the stream is the only output.
+    #[arg(long, required = true)]
+    pub ndjson: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DocumentsCmd {
+    /// The health record and the published documents, newest first
+    /// (document-list/v1). Lists without downloading.
+    #[command(visible_alias = "ls")]
+    List {
+        #[command(flatten)]
+        org: OrgArg,
+        #[command(flatten)]
+        range: pk_cli_documents::RangeArgs,
+    },
+    /// Save one document (`documents download <ID> -o <PATH>`) or every one
+    /// (`--all -o <DIR>`). Opening a document marks it read on the portal,
+    /// as the portal's own download does.
+    Download {
+        #[command(flatten)]
+        org: OrgArg,
+        /// A document id from `documents list` (`ccda` is the health record).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Every document, into the directory -o names.
+        #[arg(long)]
+        all: bool,
+        /// The file (one document) or the directory (--all).
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+    },
 }
 
 /// `ecw api GET <PATH>`: read-only, so the method is GET alone.

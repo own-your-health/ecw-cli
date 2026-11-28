@@ -15,6 +15,8 @@ use base64::Engine;
 
 pub const USERNAME: &str = "alex-example";
 pub const PASSWORD: &str = "synthetic pass 1";
+/// The signed-in pages' CSRF token (`home.html`).
+pub const CSRF: &str = "00000000-0000-0000-0000-0000000d0c5f";
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/portal/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -28,6 +30,12 @@ pub struct State {
     pub sign_ins: usize,
     /// Every request line, in order.
     pub requests: Vec<String>,
+    /// The health record was asked for (`requestPHR.jsp`) on this session.
+    pub requested: bool,
+    /// The health record was built (`renderPHR.jsp`) after being asked for.
+    pub rendered: bool,
+    /// `requestPHR.jsp` answers `corrupt`: no health record data.
+    pub no_record: bool,
 }
 
 pub struct Mock {
@@ -61,6 +69,10 @@ impl Mock {
 
     pub fn sign_ins(&self) -> usize {
         self.state.lock().unwrap().sign_ins
+    }
+
+    pub fn no_record(&self) {
+        self.state.lock().unwrap().no_record = true;
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -224,6 +236,77 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                     )],
                     "",
                 );
+            }
+        }
+        ("POST", path) if path.starts_with("/portal1/jsp/jspnew/") => {
+            let signed_in = {
+                let s = state.lock().unwrap();
+                s.session.is_some() && req.cookie("JSESSIONID") == s.session
+            };
+            if !signed_in {
+                return respond(
+                    &mut stream,
+                    "302 Found",
+                    &[("Location", "/portal1/jsp/100mp/login_otp.jsp".to_string())],
+                    "",
+                );
+            }
+            if req.header("x-csrf-token") != Some(CSRF) {
+                return respond(&mut stream, "403 Forbidden", &[], "");
+            }
+            let mut s = state.lock().unwrap();
+            match path {
+                "/portal1/jsp/jspnew/requestPHR.jsp" if req.body == "q=PHR&fromDate=undefined&toDate=undefined" => {
+                    s.requested = true;
+                    let answer = if s.no_record { "corrupt" } else { "7" };
+                    drop(s);
+                    respond(&mut stream, "200 OK", &[html], answer);
+                }
+                "/portal1/jsp/jspnew/renderPHR.jsp" if req.body == "fromDate=&toDate=" => {
+                    s.rendered = s.requested;
+                    drop(s);
+                    respond(&mut stream, "200 OK", &[html], "<div>synthetic record view</div>");
+                }
+                "/portal1/jsp/jspnew/dmportalJson.jsp" if req.form("page").as_deref() == Some("1") => {
+                    drop(s);
+                    respond(&mut stream, "200 OK", &[html], &fixture("documents.json"));
+                }
+                _ => {
+                    drop(s);
+                    respond(&mut stream, "400 Bad Request", &[], "");
+                }
+            }
+        }
+        ("GET", "/portal1/jsp/jspnew/downloadPHR.jsp") => {
+            let s = state.lock().unwrap();
+            let signed_in = s.session.is_some() && req.cookie("JSESSIONID") == s.session;
+            let body = if signed_in && s.rendered {
+                fixture("ccda.xml")
+            } else {
+                String::new()
+            };
+            drop(s);
+            let octet = ("Content-Type", "application/octet-stream".to_string());
+            respond(&mut stream, "200 OK", &[octet], &body);
+        }
+        ("GET", "/portal1/ftpdataservlet") => {
+            let s = state.lock().unwrap();
+            let signed_in = s.session.is_some() && req.cookie("JSESSIONID") == s.session;
+            drop(s);
+            let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let has = |kv: &str| query.split('&').any(|p| p == kv);
+            if !signed_in {
+                respond(
+                    &mut stream,
+                    "302 Found",
+                    &[("Location", "/portal1/jsp/100mp/login_otp.jsp".to_string())],
+                    "",
+                );
+            } else if has("action=downloadDMPortal") && has("docid=101") && has("filename=s-101.pdf") {
+                let octet = ("Content-Type", "application/octet-stream".to_string());
+                respond(&mut stream, "200 OK", &[octet], "%PDF-1.4\n% synthetic\n%%EOF\n");
+            } else {
+                respond(&mut stream, "500 Internal Server Error", &[], "");
             }
         }
         ("GET", path) if path.starts_with("/portal1/jsp/jspnew/") => {

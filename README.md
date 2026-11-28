@@ -5,9 +5,12 @@ Unofficial; not affiliated with or endorsed by eClinicalWorks or healow.
 `ecw` signs in to a medical practice's eClinicalWorks patient portal as you
 and reads your own records there, for
 [medrec](https://github.com/own-your-health/medrec-cli) (`medrec import
---from ecw`) or for files you keep yourself. It is read-only: it sends GET
-requests, and the sign-in post the portal's own page sends. Nothing it does
-changes anything at the practice.
+--from ecw`) or for files you keep yourself: the health record the portal
+offers as a C-CDA document, and the documents the practice published to the
+portal. It is read-only: it sends GET requests, and the posts the portal's
+own pages send to sign in, build the health record and list documents.
+Downloading a document marks it read on the portal, as the portal's own
+download does; nothing else it does changes anything at the practice.
 
 ## Who it is for
 
@@ -75,6 +78,11 @@ ecw auth login --profile adult1 --org clinic --username <USER NAME>
 #    or: ecw auth login ... --username-op op://Vault/Item/username --op op://Vault/Item/password
 
 ecw auth status --profile adult1 --org clinic
+
+# 4. Read.
+ecw documents list --profile adult1 --org clinic
+ecw records export --profile adult1 --org clinic --ndjson > records.ndjson
+#    or straight into medrec: medrec import --from ecw ...
 ```
 
 Every command that uses a sign-in takes `--profile` (or `ECW_PROFILE`) and
@@ -103,14 +111,21 @@ practice is never picked for you.
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
 | `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |
+| `patients list` | The login's patient: the id its health record names (`patient-list/v1`) |
+| `records export --ndjson` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
+| `documents list` | The health record and the published documents, newest first (`document-list/v1`); `--since`, `--until`, `--limit` |
+| `documents download <ID> -o <FILE>`, `--all -o <DIR>` | Save one, or every one (`document-download/v1`, `document-download-batch/v1`) |
 | `api GET <PATH>` | One read on the portal as the profile; the answer as the portal sends it |
 | `config path\|show`, `info`, `completions`, `self-update` | As in every family CLI |
 
 `--json` gives one JSON document per command. Exit codes: 0 ok, 2 usage,
 3 sign-in, 4 not found, 5 the portal, 6 confirmation needed.
 
-Records export (`records export --ndjson`, `records-stream/v1`, and
-`documents list|download`) is not in this version yet.
+The health record is what the portal's "Personal Health Record" page
+offers: the practice's summary of problems, medications, allergies, results,
+vital signs, immunizations, procedures and the rest, as one C-CDA document.
+`ecw` passes it on whole; it does not read the record's contents. The
+portal's own visit notes, messages and statements are not exported.
 
 ## Where things are kept
 

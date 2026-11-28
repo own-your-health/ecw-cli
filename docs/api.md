@@ -53,8 +53,83 @@ The answer is a 302:
 | the sign-in page | Not signed in | exit 5 |
 | anywhere else | Signed in: ecw follows it on the portal and requires that the page it lands on is not the sign-in form | stored |
 
-What a signed-in session's first page is, and what ends a session, are
-checked with a real account; this section gains them then.
+A good sign-in lands on `<root>/jsp/jspnew/dashboard.jsp`; ecw keeps that
+path as the sign-in's home page (`auth status` shows it).
+
+## Sessions
+
+The session is the `JSESSIONID` cookie (with `logintoken` and the gateway's
+affinity cookie). ecw keeps the cookies in the vault and writes them back
+after every read. An ended session answers a page with a redirect to the
+sign-in page; ecw then signs in again once with the stored password and
+repeats the read.
+
+The sign-in page itself always shows the sign-in form, signed in or not,
+so a read of it (or of `/`) looks like an ended session every time. Read a
+signed-in page instead.
+
+## Reading
+
+Every signed-in page carries `<meta name="_csrf" content="…">`; the pages'
+scripts send it as `X-CSRF-TOKEN` on each post, with
+`Content-Type: application/x-www-form-urlencoded`. The pages can also
+encrypt whole requests (`security.js`, when the session's
+`isEnableFullRequestEncryption` is on); plain requests are accepted when it
+is off, as it was on the portal checked.
+
+### The health record (C-CDA)
+
+The "Personal Health Record" page, `jsp/jspnew/phrRequest.jsp`, runs three
+steps; ecw runs them in its order:
+
+1. `POST jsp/jspnew/requestPHR.jsp`, body
+   `q=PHR&fromDate=undefined&toDate=undefined` (the script's variables are
+   undefined when no dates are chosen, and go as the word). Answers an id;
+   `-999` when the session has timed out; `corrupt` when there is no health
+   record data (ecw: exit 4).
+2. `POST jsp/jspnew/renderPHR.jsp`, body `fromDate=&toDate=`. Builds the
+   record for the session and answers its HTML view.
+3. `GET jsp/jspnew/downloadPHR.jsp` ("Download CCDA"): the record as a C-CDA
+   XML document (`<ClinicalDocument>`), sent as
+   `application/octet-stream`.
+
+**Trap:** step 3 answers 200 with an empty body until steps 1 and 2 have run
+on the session. ecw requires a `<ClinicalDocument>` and stops otherwise.
+
+The patient's id is the C-CDA's `recordTarget/patientRole/id` with an
+`extension`: the practice's own id for the patient. It is the stream's
+`Patient.id`.
+
+### Documents
+
+The "Documents" page, `jsp/jspnew/dmportal.jsp`, lists the files the
+practice published to the portal in a grid:
+
+- `POST jsp/jspnew/dmportalJson.jsp`, body
+  `_search=false&nd=<ms>&rows=<N>&page=<P>&sidx=&sord=desc` (jqGrid's).
+  Answers `{"page","total","records","rows":[{"id","cell":[…]}]}`, the cells
+  in the page's column order: `docid`, `customname` (the name shown),
+  `filename`, `docname` (the stored file), `publishDate` (`MM/DD/YYYY`),
+  two buttons, `path`, `type`, `documentread`, a mobile view. With no
+  documents it answers `{"rows":[]}`. ecw reads either cells or named
+  fields.
+- `GET ftpdataservlet?action=downloadDMPortal&dirpath=<path>&filename=<docname>&publishdate=<publishDate>&docid=<docid>&customName=<customname>`:
+  the file. The page reloads the grid after a download, which marks the
+  document read (`documentread`): the one thing a read changes.
+
+## What ecw emits
+
+`records export --ndjson` writes records-stream/v1 with `method: portal`:
+
+| Resource | From |
+|---|---|
+| `Organization` `ecw-<org>` | the configured practice; its name from the dashboard's `strPracticeName` |
+| `Patient` | the C-CDA's patient id, nothing else: the record itself holds the details |
+| `DocumentReference` `ccda` and `Binary` `ccda` | the C-CDA: LOINC 34133-9, format `urn:hl7-org:sdwg:ccda-structuredBody:2.1`, dated by its `effectiveTime` |
+| `DocumentReference` and `Binary` `doc-<docid>` | each published document, dated by its publish date, typed by its file's bytes |
+
+A document the portal will not serve is a skip in the trailer, not a failed
+export.
 
 ## Traps
 

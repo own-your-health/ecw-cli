@@ -9,6 +9,8 @@ pub mod cli;
 pub mod fsutil;
 pub mod orgs;
 pub mod portal;
+pub mod read;
+pub mod records;
 pub mod session;
 pub mod source;
 pub mod time;

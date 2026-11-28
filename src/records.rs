@@ -901,6 +901,11 @@ mod tests {
         let a = patient_id("/portal1", "1.2.3", "E-0001");
         assert!(a.starts_with('e') && a.len() == 25, "{a}");
         assert!(!a.contains("E-0001"));
+        // Pinned: computed once outside ecw (Python's hashlib over the same
+        // parts). A change here files every patient again.
+        assert_eq!(a, "e65942a326efedaf78fd5999c");
+        // Lengths keep the parts from running together.
+        assert_ne!(patient_id("p", "1.2", "3E"), patient_id("p", "1.23", "E"));
         // The portal number and the root both scope it.
         assert_ne!(a, patient_id("/portal2", "1.2.3", "E-0001"));
         assert_ne!(a, patient_id("/portal1", "1.2.4", "E-0001"));

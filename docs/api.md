@@ -108,14 +108,13 @@ ecw never emits it. ecw skips an `id` whose `root` is the Social Security
 number OID (`2.16.840.1.113883.4.1`). The patient's id in the stream,
 `patients list` and `--patient` is derived from it (health-records/v1
 §1.3): `e` and the first 24 hex digits of SHA-256 over `ecw-patient`,
-`root`, the identifier's `root` and its `extension`, each written as its
-length, a colon and itself. The `root` is the practice's own assigning
-authority, which keeps ids from repeating across practices, and it does not
-change when the portal moves to another host. An identifier with no `root`
-takes `portal` and the portal's path (`/portal<N>`) in its place. It names
-the person at the practice, so every login that sees the same record gets
-the same id. This derivation is persisted identity: a change files every
-patient again.
+the portal's path (`/portal<N>`, the practice's portal number), the
+identifier's `root` and its `extension`, each written as its length, a
+colon and itself. The portal number keeps two practices' ids apart whatever
+`root` eClinicalWorks writes, and the host is left out, so a move of the
+portal to another host keeps the id. It names the person at the practice,
+so every login that sees the same record gets the same id. This derivation
+is persisted identity: a change files every patient again.
 
 ### Documents
 

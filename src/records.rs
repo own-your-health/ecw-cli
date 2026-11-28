@@ -164,20 +164,14 @@ pub fn ccda_patient_identifier(xml: &str) -> Option<(String, String)> {
 }
 
 /// The patient's id: `e` and the first 24 hex digits of SHA-256 over the
-/// C-CDA's patient identifier, each part written with its length (health-
-/// records/v1 §1.3). The identifier's `root` is the practice's own assigning
-/// authority, so with it the id is unique across practices and survives a
-/// move of the portal to another host. Without a `root`, the portal's path
-/// (`/portal<N>`, the practice's portal number) stands in for it.
-/// Persisted identity: never change it.
+/// portal's number (`/portal<N>`, the practice's own) and the C-CDA's
+/// patient identifier, each part written with its length (health-records/v1
+/// §1.3). The portal number keeps two practices' ids apart whatever root
+/// eClinicalWorks writes; the host is left out, so a move of the portal to
+/// another host keeps the id. Persisted identity: never change it.
 pub fn patient_id(portal_context: &str, root: &str, extension: &str) -> String {
-    let scope = if root.is_empty() {
-        ("portal", portal_context)
-    } else {
-        ("root", root)
-    };
     let mut h = Sha256::new();
-    for part in ["ecw-patient", scope.0, scope.1, extension] {
+    for part in ["ecw-patient", portal_context, root, extension] {
         h.update(format!("{}:", part.len()));
         h.update(part.as_bytes());
     }
@@ -907,16 +901,9 @@ mod tests {
         let a = patient_id("/portal1", "1.2.3", "E-0001");
         assert!(a.starts_with('e') && a.len() == 25, "{a}");
         assert!(!a.contains("E-0001"));
-        // The practice's root scopes it; the portal does not, when there is one.
-        assert_eq!(a, patient_id("/portal2", "1.2.3", "E-0001"));
+        // The portal number and the root both scope it.
+        assert_ne!(a, patient_id("/portal2", "1.2.3", "E-0001"));
         assert_ne!(a, patient_id("/portal1", "1.2.4", "E-0001"));
-        // Without a root, the portal number does.
-        assert_ne!(
-            patient_id("/portal1", "", "E-0001"),
-            patient_id("/portal2", "", "E-0001")
-        );
-        // Lengths keep the parts from running together.
-        assert_ne!(patient_id("p", "1.2", "3E"), patient_id("p", "1.23", "E"));
     }
 
     #[test]

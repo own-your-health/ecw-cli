@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta name="_csrf_header" content="X-CSRF-Token">
+<meta name="_csrf" content="00000000-0000-0000-0000-00000000c5f0">
+<title>Patient Portal Login Page</title>
+<script>
+var contextName = "/portal1";
+var strPracticeName = "Example%20Clinic";
+var strPracticeInfo = "Synthetic%20practice%20information";
+</script>
+</head>
+<body>
+<form id="userCred" method="post" autocomplete="off" action="" name="userCred">
+<input type="hidden" name="nact" id="nact" value="0"/>
+<input type="hidden" name="token" id="token" value="00000000-0000-0000-0000-000000aaaac3"/>
+<input type="hidden" name="sessionvalue" id="sessionvalue" value="SYNTHETICSESSIONVALUE0001"/>
+<input type="hidden" id="password" name="password" value="" autocomplete="off" style="display: none;"/>
+<input type="hidden" name="UNCEnabled" id="UNCEnabled" value="false"/>
+<input type="hidden" id="passwordPM" name="passwordPM" value=""/>
+<input type="text" class="form-control pl50" id="loginUser" name="loginUser" autocomplete="username" required>
+<input type="password" class="form-control pl50" id="enterPwd" autocomplete="current-password" required>
+</form>
+<input type="hidden" value="" name="pwdStore" id="pwdStore"/>
+<div class="p-code">Practice Code<span class="code">ABCDEF</span></div>
+</body>
+</html>

@@ -1,0 +1,256 @@
+//! A portal on 127.0.0.1 that answers as the eClinicalWorks portal does in
+//! docs/api.md: the sign-in page, the key exchange, the sign-in post (it
+//! decrypts `passwordPM` with the fixture's key and checks it), and a
+//! signed-in page that only a session cookie reaches. Synthetic throughout.
+
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
+use base64::Engine;
+
+pub const USERNAME: &str = "alex-example";
+pub const PASSWORD: &str = "synthetic pass 1";
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!("{}/tests/fixtures/portal/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+#[derive(Default)]
+pub struct State {
+    /// The session id the last good sign-in issued.
+    pub session: Option<String>,
+    /// Sign-in posts, good or bad.
+    pub sign_ins: usize,
+    /// Every request line, in order.
+    pub requests: Vec<String>,
+}
+
+pub struct Mock {
+    pub root: String,
+    pub state: Arc<Mutex<State>>,
+}
+
+impl Mock {
+    pub fn start() -> Mock {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(State::default()));
+        let shared = state.clone();
+        let counter = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                handle(stream, &shared, &counter);
+            }
+        });
+        Mock {
+            root: format!("http://127.0.0.1:{port}/portal1"),
+            state,
+        }
+    }
+
+    /// End the current session, as the portal does after a while.
+    pub fn expire(&self) {
+        self.state.lock().unwrap().session = None;
+    }
+
+    pub fn sign_ins(&self) -> usize {
+        self.state.lock().unwrap().sign_ins
+    }
+
+    pub fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.header("cookie")?.split(';').find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == name).then(|| v.to_string())
+        })
+    }
+
+    fn form(&self, name: &str) -> Option<String> {
+        self.body.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == name).then(|| decode(v))
+        })
+    }
+}
+
+fn decode(v: &str) -> String {
+    let v = v.replace('+', " ");
+    let mut out = Vec::new();
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(x) = v.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(x);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).ok()?;
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let len = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).ok()?;
+    Some(Request {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &str) {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    let _ = stream.write_all(out.as_bytes());
+}
+
+fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
+    let Some(req) = read_request(&mut stream) else { return };
+    state
+        .lock()
+        .unwrap()
+        .requests
+        .push(format!("{} {}", req.method, req.path));
+    let html = ("Content-Type", "text/html;charset=UTF-8".to_string());
+    match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
+        ("GET", "/portal1/jsp/100mp/login_otp.jsp") => {
+            let pre = format!("PRE{}", counter.fetch_add(1, Ordering::Relaxed));
+            respond(
+                &mut stream,
+                "200 OK",
+                &[
+                    html,
+                    ("Set-Cookie", format!("JSESSIONID={pre}; Path=/portal1; HttpOnly")),
+                ],
+                &fixture("login.html"),
+            );
+        }
+        ("POST", "/portal1/encreq") => {
+            let ok = req.header("x-csrf-token") == Some("00000000-0000-0000-0000-00000000c5f0")
+                && req.body == "action=getAesKeyForLogin"
+                && req.cookie("JSESSIONID").is_some_and(|c| c.starts_with("PRE"));
+            if ok {
+                respond(&mut stream, "200 OK", &[], &fixture("encreq.json"));
+            } else {
+                respond(&mut stream, "403 Forbidden", &[], "");
+            }
+        }
+        ("POST", "/portal1/jsp/100mp/login_otp.jsp") => {
+            state.lock().unwrap().sign_ins += 1;
+            let good = req.form("nact").as_deref() == Some("1")
+                && req.form("token").as_deref() == Some("00000000-0000-0000-0000-000000aaaac3")
+                && req.form("loginUser").as_deref() == Some(USERNAME)
+                && req.form("passwordPM").is_some_and(|pm| decrypt(&pm) == PASSWORD)
+                && req.form("pwdStore").is_none();
+            if good {
+                let session = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
+                state.lock().unwrap().session = Some(session.clone());
+                respond(
+                    &mut stream,
+                    "302 Found",
+                    &[
+                        ("Location", "/portal1/jsp/jspnew/home.jsp".to_string()),
+                        ("Set-Cookie", format!("JSESSIONID={session}; Path=/portal1; HttpOnly")),
+                    ],
+                    "",
+                );
+            } else {
+                respond(
+                    &mut stream,
+                    "302 Found",
+                    &[(
+                        "Location",
+                        "/portal1/jsp/jspnew/template.jsp?templateUrl=loginfailed".to_string(),
+                    )],
+                    "",
+                );
+            }
+        }
+        ("GET", path) if path.starts_with("/portal1/jsp/jspnew/") => {
+            let session = state.lock().unwrap().session.clone();
+            if session.is_some() && req.cookie("JSESSIONID") == session {
+                respond(&mut stream, "200 OK", &[html], &fixture("home.html"));
+            } else {
+                respond(
+                    &mut stream,
+                    "302 Found",
+                    &[("Location", "/portal1/jsp/100mp/login_otp.jsp".to_string())],
+                    "",
+                );
+            }
+        }
+        _ => respond(&mut stream, "404 Not Found", &[], ""),
+    }
+}
+
+/// `passwordPM` decrypted with the fixture's key, its space padding removed.
+fn decrypt(pm: &str) -> String {
+    let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(pm) else {
+        return String::new();
+    };
+    let d = cbc::Decryptor::<aes::Aes128>::new(b"example-key-0001".into(), b"example-iv-00001".into());
+    match d.decrypt_padded_mut::<NoPadding>(&mut bytes) {
+        Ok(plain) => String::from_utf8_lossy(plain).trim_end_matches(' ').to_string(),
+        Err(_) => String::new(),
+    }
+}

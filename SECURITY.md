@@ -1,0 +1,41 @@
+# Security
+
+Report a vulnerability privately through GitHub's "Report a vulnerability"
+(Security tab), not in an issue.
+
+## What ecw touches
+
+- Contacts no server except GitHub, for `self-update`; the configured
+  practice portals, each only under its own root
+  (`https://<host>.ecwcloud.com/portal<N>`, on eClinicalWorks' domains
+  alone, checked when the practice is added and again before every
+  request); and, for `orgs check` only, healow's public list of practices
+  (no credential sent). Redirects are followed one hop at a time and only
+  on the portal.
+- Sends to the portal: the sign-in post its own page sends (the user name,
+  and the password encrypted as the page encrypts it), and GET requests.
+  `ecw api` is held to GET, under the portal's root, checked before
+  anything is sent.
+- Stores one vault entry per profile and practice, `<profile>/<org>`: the
+  user name, the password, the session's cookies and two times. The vault
+  (`pk_cli_auth::vault`) is encrypted owner-only files under
+  `~/.config/ecw/vault/`, with one key in the keychain (service
+  `piekstra.ecw`, account `vault-key`). A secret never goes on a command
+  line or into a log, and no error quotes an answer's body.
+- The config file (`0600`) holds the profile names and the practices'
+  portal addresses: no secret, no user name, no record.
+- `auth logout`, `profiles remove` and `auth reset` remove what they name.
+
+## What ecw never does
+
+- Changes anything at the practice: no message, payment, form or setting.
+- Sends a record or its contents anywhere but stdout or a file you name.
+- Takes a password on the command line.
+
+## Tests
+
+`ECW_KEYCHAIN_SERVICE` (tests and `make smoke` only) moves the vault under
+`$XDG_CONFIG_HOME` with its key in a file there, so no test reads or writes
+the keychain, and `ECW_TEST_PORTAL_ROOT` points every practice at a server
+on this machine; both are ignored unless that variable is set, and the
+portal override accepts only a loopback address.

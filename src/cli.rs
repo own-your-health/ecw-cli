@@ -1,0 +1,200 @@
+//! The command tree (piekstra-cli/1, health-records/v1, documents/v1).
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
+use pk_cli_core::CommonArgs;
+use pk_cli_secrets::{OpArgs, SecretSourceArgs};
+use pk_cli_selfupdate::SelfUpdateArgs;
+
+pub const BIN: &str = "ecw";
+
+/// A patient's own records from a medical practice's eClinicalWorks patient
+/// portal, read as the signed-in account. Read-only; unofficial.
+#[derive(Parser, Debug)]
+#[command(name = BIN, version, long_version = pk_cli_core::version!(), about, long_about = None)]
+pub struct Cli {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// Override the config file location.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Read as this profile: one login, added with `ecw profiles add
+    /// <NAME>`. There is no default profile.
+    #[arg(long, global = true, env = "ECW_PROFILE", value_name = "NAME")]
+    pub profile: Option<String>,
+
+    /// Whether --profile was given as a flag rather than through
+    /// ECW_PROFILE (`source::given_on_line`).
+    #[arg(skip)]
+    pub profile_flag: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// The portal sign-in: one per --profile and --org.
+    #[command(subcommand)]
+    Auth(AuthCmd),
+    /// The logins: one profile per person's portal account (profile-list/v1).
+    #[command(subcommand)]
+    Profiles(ProfilesCmd),
+    /// The practices: each one's eClinicalWorks patient portal, by a name of
+    /// your own (org-list/v1).
+    #[command(subcommand)]
+    Orgs(OrgsCmd),
+    /// One read of the practice's portal as --profile and --org, printed as
+    /// the portal answers it: `GET <PATH>` under the portal's address.
+    /// Read-only: no other method is sent.
+    Api(ApiArgs),
+    /// Where the config file is, and what it holds.
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// Update to the latest release from GitHub.
+    SelfUpdate(SelfUpdateArgs),
+    /// Print a shell completion script.
+    Completions { shell: Shell },
+    /// Machine-readable capability discovery (cli-info/v1).
+    Info,
+}
+
+/// The practice a command reads.
+#[derive(Args, Debug, Clone)]
+pub struct OrgArg {
+    /// A practice added with `ecw orgs add <NAME> --portal <URL>`.
+    #[arg(long, env = "ECW_ORG", value_name = "NAME")]
+    pub org: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuthCmd {
+    /// Sign in to the practice's portal as --profile with the account's user
+    /// name and password, and keep both and the session in ecw's vault:
+    /// encrypted files under ~/.config/ecw/vault/, sealed with a key held in
+    /// the OS keychain (auth-login/v1). A later command whose session has
+    /// ended signs in again with them, without a person.
+    ///
+    /// The password comes from --stdin, --from-env <VAR>, --op
+    /// <op://vault/item/field>, or a prompt at a terminal; never from the
+    /// command line.
+    Login(LoginCmd),
+    /// Whether a sign-in is stored for --profile and --org, and when it was
+    /// last used (auth-status/v1). Sends no request.
+    Status(OrgArg),
+    /// Remove the stored user name, password and session for --profile and
+    /// --org (auth-logout/v1).
+    Logout(OrgArg),
+    /// Remove every stored sign-in and the vault's key from the keychain
+    /// (auth-reset/v1): the way out when the key is lost or damaged. Asks
+    /// first; without a terminal it needs --force (exit 6).
+    Reset {
+        /// Do not ask.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct LoginCmd {
+    #[command(flatten)]
+    pub org: OrgArg,
+    /// The portal account's user name.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with = "username_op",
+        required_unless_present = "username_op"
+    )]
+    pub username: Option<String>,
+    /// Read the user name from 1Password (a secret reference such as
+    /// op://Vault/Item/username), instead of --username.
+    #[arg(long, value_name = "REFERENCE")]
+    pub username_op: Option<pk_cli_secrets::OpRef>,
+    #[command(flatten)]
+    pub password: SecretSourceArgs,
+    #[command(flatten)]
+    pub op: OpArgs,
+    /// Replace a sign-in already stored for the profile and practice.
+    #[arg(long)]
+    pub overwrite: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfilesCmd {
+    /// The configured profiles, by name (profile-list/v1).
+    #[command(visible_alias = "ls")]
+    List,
+    /// Add a profile: 1 to 32 lowercase letters, digits, `-` or `_`,
+    /// starting with a letter or a digit (profile-add/v1).
+    Add { name: String },
+    /// Remove a profile with every sign-in stored for it (profile-remove/v1).
+    /// Asks first; without a terminal it needs --force (exit 6).
+    Remove {
+        name: String,
+        /// Do not ask.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OrgsCmd {
+    /// The configured practices (org-list/v1).
+    #[command(visible_alias = "ls")]
+    List,
+    /// Add a practice by its patient portal's address: the portal's sign-in
+    /// page, as the practice's website links it
+    /// (https://<host>.ecwcloud.com/portal<N>/...). Makes no request
+    /// (org-add/v1).
+    Add(OrgAddArgs),
+    /// Remove a practice from the config (org-remove/v1). Fails while a
+    /// profile still has a sign-in stored for it.
+    Remove { name: String },
+    /// Read a practice's portal sign-in page and healow's public list of
+    /// practices with eClinicalWorks' patient API turned on, and say what
+    /// the portal names the practice, its practice code, and whether the API
+    /// is on (org-check/v1). Signs in to nothing.
+    Check {
+        /// A configured practice's name, or a portal address.
+        practice: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct OrgAddArgs {
+    /// Your own name for the practice: 1 to 32 lowercase letters, digits,
+    /// `-` or `_`.
+    pub name: String,
+    /// The portal's sign-in page or its root.
+    #[arg(long, value_name = "URL")]
+    pub portal: String,
+}
+
+/// `ecw api GET <PATH>`: read-only, so the method is GET alone.
+#[derive(Args, Debug, Clone)]
+pub struct ApiArgs {
+    #[command(flatten)]
+    pub org: OrgArg,
+    /// GET (any case). No other method is sent.
+    pub method: String,
+    /// A path under the portal's root (leading /, e.g.
+    /// /jsp/100mp/...), or a URL on the portal's host.
+    pub path: String,
+    /// Write the answer's body to this file instead of stdout.
+    #[arg(short, long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Print the config file path.
+    Path,
+    /// Show the configuration: the profiles and the practices. It holds no
+    /// secret.
+    Show,
+}

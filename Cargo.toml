@@ -39,6 +39,7 @@ base64 = "0.22"
 # the portal hands out for that sign-in (docs/api.md, "Signing in").
 aes = "0.8"
 cbc = "0.1"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

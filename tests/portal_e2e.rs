@@ -300,3 +300,412 @@ fn orgs_check_reads_the_page_and_the_list() {
     assert_eq!(v["practice_code"], "ABCDEF");
     assert_eq!(v["patient_api"], true);
 }
+
+fn signed_in() -> Env {
+    let env = Env::new();
+    env.login(PASSWORD).success();
+    env
+}
+
+fn lines(out: &assert_cmd::assert::Assert) -> Vec<Value> {
+    String::from_utf8_lossy(&out.get_output().stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("an NDJSON line"))
+        .collect()
+}
+
+const WHO: [&str; 4] = ["--profile", "home", "--org", "clinic"];
+
+/// The synthetic patient's id, as ecw derives it for the test practice.
+fn patient() -> String {
+    ecw::records::patient_id("/portal1", "2.999.1", "E-0001")
+}
+
+fn skips(trailer: &Value) -> Vec<(String, String)> {
+    trailer["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap().to_string(),
+                s["code"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_export_streams_the_health_record_and_the_documents() {
+    let env = signed_in();
+    let out = env
+        .ecw()
+        .args(["records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    let l = lines(&out);
+    let header = &l[0];
+    assert_eq!(header["schema"], "records-stream/v1");
+    assert_eq!(header["method"], "portal");
+    assert_eq!(header["patient"]["id"], patient());
+    assert_eq!(header["organization"]["id"], "ecw-clinic");
+    assert_eq!(header["organization"]["name"], "Example Clinic");
+    assert_eq!(header["organization"]["vendor"], "eclinicalworks");
+    // The practice's own patient id never leaves the C-CDA.
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    let outside_ccda: String = l
+        .iter()
+        .filter(|v| v["resourceType"] != "Binary")
+        .map(|v| v.to_string())
+        .collect();
+    assert!(!outside_ccda.contains("E-0001"), "{text}");
+
+    for v in l.iter().filter(|v| v.get("resourceType").is_some()) {
+        assert_eq!(v["meta"]["source"], "ecw:portal", "{v}");
+        assert_eq!(v["meta"]["tag"][0]["code"], "mapped-from-patient-portal");
+        assert!(v["meta"]["lastUpdated"].is_string(), "{v}");
+    }
+
+    let of = |t: &str| l.iter().filter(|v| v["resourceType"] == t).collect::<Vec<_>>();
+    let refs = of("DocumentReference");
+    let ccda = refs.iter().find(|r| r["id"] == "ccda").expect("the health record");
+    assert_eq!(ccda["type"]["coding"][0]["code"], "34133-9");
+    assert_eq!(ccda["subject"]["reference"], format!("Patient/{}", patient()));
+    assert_eq!(ccda["date"], "1111-11-11T00:00:00Z");
+    assert_eq!(ccda["meta"]["lastUpdated"], "1111-11-11T00:00:00Z");
+    assert_eq!(ccda["category"][0]["text"], "health record");
+    let letter = refs.iter().find(|r| r["id"] == "doc-101").expect("the letter");
+    assert_eq!(letter["description"], "Example letter");
+    assert_eq!(letter["category"][0]["text"], "Letter");
+    assert_eq!(letter["date"], "2020-01-03T00:00:00Z");
+    assert_eq!(letter["content"][0]["attachment"]["contentType"], "application/pdf");
+
+    let bins = of("Binary");
+    let xml = bins.iter().find(|b| b["id"] == "ccda").unwrap();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(xml["data"].as_str().unwrap())
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("<ClinicalDocument"));
+    let letter_bin = bins.iter().find(|b| b["id"] == "doc-101").unwrap();
+    assert_eq!(letter_bin["meta"]["lastUpdated"], "2020-01-03T00:00:00Z");
+
+    // Both grid pages were read. The image the portal fails to serve and
+    // the "report" that is an error page are skips, not a failed export.
+    let trailer = l.last().unwrap();
+    assert_eq!(trailer["schema"], "records-stream-end/v1");
+    assert_eq!(trailer["complete"], true);
+    assert_eq!(trailer["counts"]["DocumentReference"], 2);
+    assert_eq!(trailer["counts"]["Binary"], 2);
+    assert_eq!(trailer["counts"]["Patient"], 1);
+    assert_eq!(trailer["counts"]["Organization"], 1);
+    let mut sk = skips(trailer);
+    sk.sort();
+    assert_eq!(
+        sk,
+        [
+            ("doc-102".to_string(), "upstream".to_string()),
+            ("doc-103".to_string(), "verify_failed".to_string())
+        ]
+    );
+
+    // The steps in the page's order.
+    let reqs = env.mock.requests();
+    let at = |p: &str| {
+        reqs.iter()
+            .position(|r| r.contains(p))
+            .unwrap_or_else(|| panic!("{p}: {reqs:?}"))
+    };
+    assert!(at("requestPHR.jsp") < at("renderPHR.jsp"));
+    assert!(at("renderPHR.jsp") < at("downloadPHR.jsp"));
+}
+
+#[test]
+fn since_bounds_the_published_documents() {
+    let env = signed_in();
+    let out = env
+        .ecw()
+        .args(["records", "export", "--ndjson", "--since", "2020-01-04"])
+        .args(WHO)
+        .assert()
+        .success();
+    let l = lines(&out);
+    assert_eq!(l[0]["since"], "2020-01-04");
+    assert_eq!(l[0]["since_unbounded"], serde_json::json!(["Organization", "Patient"]));
+    let ids: Vec<&str> = l
+        .iter()
+        .filter(|v| v["resourceType"] == "DocumentReference")
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["ccda"], "the letter is older; the other two are skips");
+    env.ecw()
+        .args(["records", "export", "--ndjson", "--since", "2020-13-01"])
+        .args(WHO)
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn the_export_can_go_to_a_directory_on_a_test_server() {
+    let env = signed_in();
+    let dir = tmp();
+    let out = env
+        .ecw()
+        .args(["records", "export", "--json", "-o", dir.to_str().unwrap()])
+        .args(WHO)
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "records-export/v1");
+    assert_eq!(v["complete"], true);
+    assert!(dir.join("records.ndjson").exists());
+}
+
+#[test]
+fn json_with_ndjson_is_a_usage_error_before_any_request() {
+    let env = signed_in();
+    let before = env.mock.requests().len();
+    env.ecw()
+        .args(["records", "export", "--ndjson", "--json"])
+        .args(WHO)
+        .assert()
+        .code(2);
+    assert_eq!(env.mock.requests().len(), before);
+}
+
+#[test]
+fn a_patient_that_is_not_the_logins_is_exit_4_before_any_output() {
+    let env = signed_in();
+    let out = env
+        .ecw()
+        .args([
+            "records",
+            "export",
+            "--ndjson",
+            "--patient",
+            "e000000000000000000000000",
+        ])
+        .args(WHO)
+        .assert()
+        .code(4);
+    assert!(out.get_output().stdout.is_empty());
+    // The error does not repeat the value given.
+    assert!(!String::from_utf8_lossy(&out.get_output().stderr).contains("e000000000000000000000000"));
+    env.ecw()
+        .args(["records", "export", "--ndjson", "--patient", &patient()])
+        .args(WHO)
+        .assert()
+        .success();
+}
+
+#[test]
+fn no_health_record_is_exit_4() {
+    let env = signed_in();
+    env.mock.no_record();
+    let out = env
+        .ecw()
+        .args(["records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .code(4);
+    assert!(out.get_output().stdout.is_empty());
+}
+
+#[test]
+fn the_export_signs_in_again_when_the_session_ended() {
+    let env = signed_in();
+    env.mock.expire();
+    let out = env
+        .ecw()
+        .args(["-q", "records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert_eq!(lines(&out).last().unwrap()["complete"], true);
+    assert_eq!(env.mock.sign_ins(), 2);
+}
+
+#[test]
+fn a_session_that_ends_between_the_record_steps_runs_all_three_again() {
+    let env = signed_in();
+    env.mock.end_on_render();
+    let out = env
+        .ecw()
+        .args(["-q", "records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    let l = lines(&out);
+    assert!(l.iter().any(|v| v["resourceType"] == "Binary" && v["id"] == "ccda"));
+    assert_eq!(env.mock.sign_ins(), 2, "one sign-in for the run, not one per step");
+    let requests = env
+        .mock
+        .requests()
+        .iter()
+        .filter(|r| r.contains("requestPHR.jsp"))
+        .count();
+    assert_eq!(requests, 2);
+}
+
+#[test]
+fn a_failed_sign_in_mid_export_is_the_runs_only_one() {
+    let env = signed_in();
+    env.mock.end_on_file();
+    let out = env
+        .ecw()
+        .args(["-q", "records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .failure();
+    assert_eq!(env.mock.sign_ins(), 2, "the stored sign-in, then one attempt");
+    let l = lines(&out);
+    assert_eq!(l.last().unwrap()["complete"], false);
+}
+
+#[test]
+fn patients_list_names_the_logins_patient() {
+    let env = signed_in();
+    let out = env
+        .ecw()
+        .args(["patients", "list", "--json"])
+        .args(WHO)
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "patient-list/v1");
+    assert_eq!(v["items"][0]["id"], patient());
+    assert_eq!(v["items"][0]["organization"], "ecw-clinic");
+}
+
+#[test]
+fn documents_list_and_download() {
+    let env = signed_in();
+    let out = env
+        .ecw()
+        .args(["documents", "list", "--json"])
+        .args(WHO)
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "document-list/v1");
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["ccda", "doc-103", "doc-102", "doc-101"],
+        "the health record, then newest first"
+    );
+    assert_eq!(v["items"][3]["file"], "2020-01-03-doc-101.pdf");
+    assert_eq!(v["items"][3]["category"], "Letter");
+
+    let limited = env
+        .ecw()
+        .args(["documents", "list", "--json", "--limit", "1"])
+        .args(WHO)
+        .assert()
+        .success();
+    let lv = json_of(&limited);
+    assert_eq!(lv["items"].as_array().unwrap().len(), 1);
+    assert_eq!(lv["total"], 4, "total counts what --limit left out");
+
+    let ranged = env
+        .ecw()
+        .args(["documents", "list", "--json", "--since", "2020-01-04"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert_eq!(json_of(&ranged)["items"].as_array().unwrap().len(), 2);
+
+    let dir = tmp();
+    let file = dir.join("letter.pdf");
+    let saved = env
+        .ecw()
+        .args([
+            "documents",
+            "download",
+            "doc-101",
+            "-o",
+            file.to_str().unwrap(),
+            "--json",
+        ])
+        .args(WHO)
+        .assert()
+        .success();
+    let sv = json_of(&saved);
+    assert_eq!(sv["schema"], "document-download/v1");
+    assert_eq!(sv["file"], "letter.pdf");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"%PDF"));
+
+    // Without -o, its own name in the current directory; `get` is `download`.
+    env.ecw()
+        .current_dir(&dir)
+        .args(["-q", "documents", "get", "doc-101"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert!(dir.join("2020-01-03-doc-101.pdf").exists());
+
+    let piped = env
+        .ecw()
+        .args(["documents", "download", "doc-101", "-o", "-"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert!(piped.get_output().stdout.starts_with(b"%PDF"));
+
+    env.ecw()
+        .args(["documents", "download", "doc-103", "-o", file.to_str().unwrap()])
+        .args(WHO)
+        .assert()
+        .code(5);
+    env.ecw()
+        .args(["documents", "download", "doc-999", "-o", file.to_str().unwrap()])
+        .args(WHO)
+        .assert()
+        .code(4);
+
+    let all = dir.join("all");
+    let batch = env
+        .ecw()
+        .args(["documents", "download", "--all", "-o", all.to_str().unwrap(), "--json"])
+        .args(WHO)
+        .assert()
+        .success();
+    let b = json_of(&batch);
+    assert_eq!(b["items"].as_array().unwrap().len(), 2, "{b}");
+    let mut codes: Vec<&str> = b["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["code"].as_str().unwrap())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, ["upstream", "verify_failed"], "{b}");
+    assert!(all.join("ccda.xml").exists());
+    assert!(all.join("2020-01-03-doc-101.pdf").exists());
+}
+
+#[test]
+fn reading_commands_need_a_profile_and_a_practice() {
+    let env = Env::new();
+    env.ecw()
+        .args(["records", "export", "--ndjson", "--org", "clinic"])
+        .assert()
+        .code(2);
+    env.ecw()
+        .args(["records", "export", "--ndjson", "--profile", "home"])
+        .assert()
+        .code(2);
+    env.ecw().args(["records", "export"]).args(WHO).assert().code(2);
+    // Not signed in yet.
+    env.ecw()
+        .args(["records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .code(3);
+}

@@ -53,8 +53,115 @@ The answer is a 302:
 | the sign-in page | Not signed in | exit 5 |
 | anywhere else | Signed in: ecw follows it on the portal and requires that the page it lands on is not the sign-in form | stored |
 
-What a signed-in session's first page is, and what ends a session, are
-checked with a real account; this section gains them then.
+A good sign-in lands on `<root>/jsp/jspnew/dashboard.jsp`; ecw keeps that
+path as the sign-in's home page (`auth status` shows it).
+
+## Sessions
+
+The session is the `JSESSIONID` cookie (with `logintoken` and the gateway's
+affinity cookie). ecw keeps the cookies in the vault and writes them back
+after every read. An ended session answers a page with a redirect to the
+sign-in page; ecw then signs in again once with the stored password and
+repeats the read.
+
+The sign-in page itself always shows the sign-in form, signed in or not,
+so a read of it (or of `/`) looks like an ended session every time. Read a
+signed-in page instead.
+
+## Reading
+
+Every signed-in page carries `<meta name="_csrf" content="…">`; the pages'
+scripts send it as `X-CSRF-TOKEN` on each post, with
+`Content-Type: application/x-www-form-urlencoded`. The pages can also
+encrypt whole requests (`security.js`, when the session's
+`isEnableFullRequestEncryption` is on); plain requests are accepted when it
+is off, as it was on the portal checked.
+
+### The health record (C-CDA)
+
+The "Personal Health Record" page, `jsp/jspnew/phrRequest.jsp`, runs three
+steps; ecw runs them in its order:
+
+1. `POST jsp/jspnew/requestPHR.jsp`, body
+   `q=PHR&fromDate=undefined&toDate=undefined` (the script's variables are
+   undefined when no dates are chosen, and go as the word). Answers an id;
+   `-999` when the session has timed out; `corrupt` when there is no health
+   record data (ecw: exit 4).
+2. `POST jsp/jspnew/renderPHR.jsp`, body `fromDate=&toDate=`. Builds the
+   record for the session and answers its HTML view.
+3. `GET jsp/jspnew/downloadPHR.jsp` ("Download CCDA"): the record as a C-CDA
+   XML document (`<ClinicalDocument>`), sent as
+   `application/octet-stream`.
+
+**Trap:** step 3 answers 200 with an empty body until steps 1 and 2 have run
+on the session. ecw requires a `<ClinicalDocument>` and stops otherwise.
+
+**Trap:** the three steps share state on the session. If the session ends
+partway (a time-out, or a browser sign-in to the same account), ecw signs
+in again and the step it was on runs on a new session where the earlier
+steps never ran, so the download is empty. ecw then runs all three again,
+once, on the new session, without another sign-in.
+
+The patient's identifier is the C-CDA's `recordTarget/patientRole/id` with
+an `extension`: the practice's own id for the patient, with its `root`.
+ecw never emits it. ecw skips an `id` whose `root` is the Social Security
+number OID (`2.16.840.1.113883.4.1`). The patient's id in the stream,
+`patients list` and `--patient` is derived from it (health-records/v1
+§1.3): `e` and the first 24 hex digits of SHA-256 over `ecw-patient`,
+the portal's path (`/portal<N>`, the practice's portal number), the
+identifier's `root` and its `extension`, each written as its length, a
+colon and itself. The portal number keeps two practices' ids apart whatever
+`root` eClinicalWorks writes, and the host is left out, so a move of the
+portal to another host keeps the id. It names the person at the practice,
+so every login that sees the same record gets the same id. This derivation
+is persisted identity: a change files every patient again.
+
+### Documents
+
+The "Documents" page, `jsp/jspnew/dmportal.jsp`, lists the files the
+practice published to the portal in a grid:
+
+- `POST jsp/jspnew/dmportalJson.jsp`, body
+  `_search=false&nd=<ms>&rows=<N>&page=<P>&sidx=&sord=desc` (jqGrid's).
+  Answers `{"page","total","records","rows":[{"id","cell":[…]}]}` (`total`
+  is the page count; ecw reads every page, and with no `total` keeps going
+  while a page is full), the cells
+  in the page's column order: `docid`, `customname` (the name shown),
+  `filename`, `docname` (the stored file), `publishDate` (`MM/DD/YYYY`),
+  two buttons, `path`, `type`, `documentread`, a mobile view. With no
+  documents it answers `{"rows":[]}`. ecw reads either cells or named
+  fields, and a row with neither `docid` nor `docname` is an error rather
+  than a shorter list.
+- `GET ftpdataservlet?action=downloadDMPortal&dirpath=<path>&filename=<docname>&publishdate=<publishDate>&docid=<docid>&customName=<customname>`:
+  the file. The page reloads the grid after a download, which marks the
+  document read (`documentread`): the one thing a read changes. ecw checks
+  the bytes against the type the stored file's name declares
+  (`verify_download`); a 200 that is an error page is skipped as
+  `verify_failed`, a failed request as `upstream`.
+
+## What ecw emits
+
+`records export --ndjson` writes records-stream/v1 with `method: portal`:
+
+| Resource | From |
+|---|---|
+| `Organization` `ecw-<org>` | the configured practice; its name from the dashboard's `strPracticeName` |
+| `Patient` | the derived id, nothing else: the record itself holds the details |
+| `DocumentReference` `ccda` and `Binary` `ccda` | the C-CDA: LOINC 34133-9, format `urn:hl7-org:sdwg:ccda-structuredBody:2.1`, `date` its `effectiveTime`'s day, category `health record` |
+| `DocumentReference` and `Binary` `doc-<docid>` | each published document: `date` its publish date, category the portal's type (`document` when none), typed by its file's bytes |
+
+Every resource carries `meta.source` `ecw:portal`, a `meta.tag`
+(`mapped-from-patient-portal`) and `meta.lastUpdated`. A document and its
+Binary are dated by the date the document carries (the C-CDA's
+`effectiveTime`, a published document's publish date), as that day at
+`00:00:00Z`. The Organization and Patient, and a document without a date,
+take the pull's time. `--since` bounds the published documents by publish
+date. The health record, the Organization and the Patient are always
+written; the header lists the last two in `since_unbounded`.
+
+A document the portal will not serve is a skip in the trailer, not a failed
+export. A sign-in that fails partway ends the export with an incomplete
+trailer: a run tries one sign-in at most.
 
 ## Traps
 

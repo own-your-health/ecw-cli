@@ -42,6 +42,9 @@ pub struct Login {
     pub signed_in_at: Option<String>,
     /// When a read last went through on the session, RFC 3339 UTC.
     pub used_at: Option<String>,
+    /// The page the last sign-in landed on: a path under the portal's root,
+    /// without its query.
+    pub home: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +57,8 @@ struct EntryOut<'a> {
     signed_in_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     used_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +71,8 @@ struct EntryIn {
     signed_in_at: Option<String>,
     #[serde(default)]
     used_at: Option<String>,
+    #[serde(default)]
+    home: Option<String>,
 }
 
 impl Login {
@@ -76,6 +83,7 @@ impl Login {
             cookies: self.cookies.as_ref().map(Secret::expose),
             signed_in_at: self.signed_in_at.as_deref(),
             used_at: self.used_at.as_deref(),
+            home: self.home.as_deref(),
         }
     }
 
@@ -88,6 +96,7 @@ impl Login {
             cookies: read.cookies.filter(|c| !c.is_empty()).map(Secret::new),
             signed_in_at: read.signed_in_at,
             used_at: read.used_at,
+            home: read.home,
         })
     }
 }
@@ -312,6 +321,7 @@ mod tests {
             cookies: Some(Secret::new("JSESSIONID=dummy")),
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
+            home: None,
         }
     }
 

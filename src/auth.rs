@@ -44,6 +44,15 @@ pub fn root_of(org: &Org) -> Result<String, CliError> {
     Ok(org.portal.as_str().to_string())
 }
 
+/// Whether reads go to a test server (the hermetic override), where a
+/// plain file of records may be written.
+pub fn test_portal() -> bool {
+    session::hermetic()
+        && std::env::var(TEST_PORTAL_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
 // ----------------------------------------------------------------- login
 
 pub fn login(
@@ -88,7 +97,7 @@ pub fn login(
         }
     }
     let mut client = Client::new(&root_of(org)?, Jar::default())?;
-    client.sign_in(&username, &password)?;
+    let home = client.sign_in(&username, &password)?;
     let now = crate::time::now_rfc3339();
     store.put(
         profile,
@@ -99,6 +108,7 @@ pub fn login(
             cookies: Some(Secret::new(client.jar.header())),
             signed_in_at: Some(now.clone()),
             used_at: Some(now),
+            home: Some(home),
         },
     )?;
     if !quiet {
@@ -130,11 +140,13 @@ pub fn status(profile: &ProfileName, org_name: &str, json: bool, quiet: bool) ->
     status.credential_in_keychain = Some(stored);
     let signed_in_at = login.as_ref().and_then(|l| l.signed_in_at.clone());
     let used_at = login.as_ref().and_then(|l| l.used_at.clone());
+    let home = login.as_ref().and_then(|l| l.home.clone());
     if json {
         let mut v = status.to_json();
         v["org"] = json!(org_name);
         v["signed_in_at"] = json!(signed_in_at);
         v["used_at"] = json!(used_at);
+        v["home"] = json!(home);
         v["renews_itself"] = json!(login.is_some());
         output::json(&v);
     } else {
@@ -144,6 +156,9 @@ pub fn status(profile: &ProfileName, org_name: &str, json: bool, quiet: bool) ->
         }
         if let Some(at) = &used_at {
             println!("Last read:     {at}");
+        }
+        if let Some(page) = &home {
+            println!("Home page:     {page}");
         }
         if login.is_some() {
             println!("Renewal:       signs in again by itself with the stored password");
@@ -212,8 +227,8 @@ pub struct Reader {
     login: Login,
     client: Client,
     quiet: bool,
-    /// Whether this run has signed in already: a second ended session in one
-    /// run is an error, not another sign-in.
+    /// Whether this run has tried a sign-in already: a second ended session
+    /// in one run is an error, not another sign-in.
     signed_in: bool,
 }
 
@@ -236,6 +251,11 @@ impl Reader {
             quiet,
             signed_in: false,
         })
+    }
+
+    /// The page the last sign-in landed on, when it is known.
+    pub fn home(&self) -> Option<String> {
+        self.login.home.clone()
     }
 
     pub fn client(&self) -> &Client {
@@ -265,10 +285,40 @@ impl Reader {
                 again
             }
         };
+        self.save()?;
+        Ok(answer)
+    }
+
+    /// Open `page` for its CSRF token, then POST `body` to `path` as the
+    /// page's script does. An answer that says the session ended signs in
+    /// again once and does both again.
+    pub fn post_from(&mut self, page: &str, path: &str, body: &str) -> Result<Answer, CliError> {
+        let url = self.client.url(path)?;
+        loop {
+            let opened = self.get(page)?;
+            let csrf = crate::portal::csrf_of(&opened.text()).ok_or_else(|| {
+                CliError::Upstream(format!("the portal's page `{page}` carries no CSRF token"))
+                    .with_remedy("docs/api.md, \"Reading\", has the pages this ecw expects")
+            })?;
+            let answer = self.client.post_form(&url, &csrf, body.to_string())?;
+            if !Client::signed_out(&answer) {
+                self.save()?;
+                return Ok(answer);
+            }
+            self.sign_in_again()?;
+        }
+    }
+
+    /// Keep the session's cookies and the time of the read.
+    fn save(&mut self) -> Result<(), CliError> {
         self.login.used_at = Some(crate::time::now_rfc3339());
         self.login.cookies = Some(Secret::new(self.client.jar.header()));
-        self.store.put(&self.profile, &self.org, &self.login)?;
-        Ok(answer)
+        self.store.put(&self.profile, &self.org, &self.login)
+    }
+
+    /// How many sign-ins this run has tried: 0 or 1.
+    pub fn sign_in_attempts(&self) -> u32 {
+        u32::from(self.signed_in)
     }
 
     fn sign_in_again(&mut self) -> Result<(), CliError> {
@@ -278,7 +328,11 @@ impl Reader {
         if !self.quiet {
             eprintln!("the kept session has ended; signing in again");
         }
-        self.client
+        // Marked before the attempt: a failed sign-in, of any kind, is the
+        // run's one. Failed sign-ins count toward the portal's lock.
+        self.signed_in = true;
+        let home = self
+            .client
             .sign_in(&self.login.username, &self.login.password)
             .map_err(|e| {
                 if e.is_auth() {
@@ -290,7 +344,7 @@ impl Reader {
                     e
                 }
             })?;
-        self.signed_in = true;
+        self.login.home = Some(home);
         self.login.signed_in_at = Some(crate::time::now_rfc3339());
         Ok(())
     }

@@ -12,12 +12,15 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   request); and, for `orgs check` only, healow's public list of practices
   (no credential sent). Redirects are followed one hop at a time and only
   on the portal.
-- Sends to the portal: the sign-in post its own page sends (the user name,
-  and the password encrypted as the page encrypts it), and GET requests.
+- Sends to the portal: GET requests, and the posts the portal's own pages
+  send: to sign in (the user name, and the password encrypted as the page
+  encrypts it), to request and build the health record, and to list
+  documents, each with the page's CSRF token.
   `ecw api` is held to GET, under the portal's root, checked before
   anything is sent.
 - Stores one vault entry per profile and practice, `<profile>/<org>`: the
-  user name, the password, the session's cookies and two times. The vault
+  user name, the password, the session's cookies, the path of the page the
+  sign-in landed on, and two times. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/ecw/vault/`, with one key in the keychain (service
   `piekstra.ecw`, account `vault-key`). A secret never goes on a command
@@ -28,8 +31,13 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 
 ## What ecw never does
 
-- Changes anything at the practice: no message, payment, form or setting.
-- Sends a record or its contents anywhere but stdout or a file you name.
+- Changes anything at the practice beyond this: downloading a published
+  document (`documents download`, `records export`) marks it read on the
+  portal, as the portal's own download does. No message, payment, form or
+  setting.
+- Sends a record or its contents anywhere but stdout, a file or directory
+  you name, or, for `documents download` without `-o`, the current
+  directory.
 - Takes a password on the command line.
 
 ## Tests

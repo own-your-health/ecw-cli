@@ -125,6 +125,12 @@ pub struct LoginForm {
 }
 
 /// Read the sign-in page's form values.
+/// A signed-in page's CSRF token (`<meta name="_csrf">`), which its scripts
+/// send as `X-CSRF-TOKEN` on every post.
+pub fn csrf_of(html: &str) -> Option<String> {
+    attr_after(html, "<meta name=\"_csrf\" content=\"").filter(|t| !t.is_empty())
+}
+
 pub fn login_form(html: &str) -> Option<LoginForm> {
     Some(LoginForm {
         csrf: attr_after(html, "<meta name=\"_csrf\" content=\"")?,
@@ -445,8 +451,9 @@ impl Client {
     /// Sign in with the account's user name and password, as the sign-in
     /// page does: the page (its cookies and form values), the key exchange,
     /// the post, and the page its redirect leads to, which must not be the
-    /// sign-in form. The jar then holds the session.
-    pub fn sign_in(&mut self, username: &Secret, password: &Secret) -> Result<(), CliError> {
+    /// sign-in form. The jar then holds the session. Returns that page's path
+    /// under the portal's root, without its query.
+    pub fn sign_in(&mut self, username: &Secret, password: &Secret) -> Result<String, CliError> {
         self.jar = Jar::default();
         let page = self.get(&self.url(LOGIN_PAGE)?)?;
         if page.status != 200 {
@@ -491,7 +498,7 @@ impl Client {
                         "the portal answered the sign-in with its sign-in page again".into(),
                     ));
                 }
-                Ok(())
+                Ok(self.path_of(&landed.url))
             }
             SignInOutcome::Refused => Err(
                 CliError::Auth("the portal did not accept the user name or password".into())
@@ -508,6 +515,45 @@ impl Client {
                 "unlock it on the portal's own sign-in page (Trouble logging in?) or by calling the practice",
             )),
             SignInOutcome::Unexpected(why) => Err(CliError::Upstream(format!("the portal's sign-in {why}"))),
+        }
+    }
+
+    /// POST a form to `url` as the portal's own scripts do (jQuery with the
+    /// page's CSRF token), following a redirect on the portal. Used only for
+    /// the reads the portal makes a post: rendering the health record and
+    /// listing documents.
+    pub fn post_form(&mut self, url: &str, csrf: &str, body: String) -> Result<Answer, CliError> {
+        let raw = self.send(
+            reqwest::Method::POST,
+            url,
+            &[
+                ("X-CSRF-TOKEN", csrf),
+                ("X-Requested-With", "XMLHttpRequest"),
+                ("Referer", url),
+            ],
+            Some(body),
+        )?;
+        match raw.location {
+            Some(next) if (300..400).contains(&raw.status) => self.get(&next),
+            _ => Ok(Answer {
+                status: raw.status,
+                url: url.to_string(),
+                content_type: raw.content_type,
+                body: raw.body,
+            }),
+        }
+    }
+
+    /// `url`'s path under the portal's root, without its query: what is
+    /// stored as a sign-in's home page.
+    pub fn path_of(&self, url: &str) -> String {
+        let path = url::Url::parse(url).map(|u| u.path().to_string()).unwrap_or_default();
+        let root = url::Url::parse(&self.root)
+            .map(|u| u.path().trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        match path.strip_prefix(&root) {
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            _ => path,
         }
     }
 

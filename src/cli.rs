@@ -48,6 +48,16 @@ pub enum Command {
     /// your own (org-list/v1).
     #[command(subcommand)]
     Orgs(OrgsCmd),
+    /// The patient a portal login is (patient-list/v1).
+    #[command(subcommand)]
+    Patients(PatientsCmd),
+    /// The patient's records as a records-stream/v1 NDJSON stream.
+    #[command(subcommand)]
+    Records(RecordsCmd),
+    /// The health record (C-CDA) and the documents the practice published
+    /// to the portal (documents/v1).
+    #[command(subcommand)]
+    Documents(DocumentsCmd),
     /// One read of the practice's portal as --profile and --org, printed as
     /// the portal answers it: `GET <PATH>` under the portal's address.
     /// Read-only: no other method is sent.
@@ -173,6 +183,79 @@ pub struct OrgAddArgs {
     /// The portal's sign-in page or its root.
     #[arg(long, value_name = "URL")]
     pub portal: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PatientsCmd {
+    /// The login's patient, under an id derived from the health record's
+    /// patient identifier. Reads the health record to find it.
+    #[command(visible_alias = "ls")]
+    List(OrgArg),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RecordsCmd {
+    /// The health record (C-CDA) and every document the practice published
+    /// to the portal, each a DocumentReference with its Binary, as
+    /// records-stream/v1: on stdout with --ndjson (what `medrec import
+    /// --from ecw` reads), or to DIR/records.ndjson with -o (test servers
+    /// only). Downloading a document marks it read on the portal, as the
+    /// portal's own download does.
+    Export(ExportArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    pub org: OrgArg,
+    /// The patient, as `patients list` names it. A portal login is one
+    /// patient, so this only checks it.
+    #[arg(long, value_name = "ID")]
+    pub patient: Option<String>,
+    /// Only published documents dated on or after this day (YYYY-MM-DD).
+    /// The health record is always written: it is the record as of today.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub since: Option<String>,
+    /// Write the stream to stdout.
+    #[arg(long, conflicts_with = "output", required_unless_present = "output")]
+    pub ndjson: bool,
+    /// Write the stream to DIR/records.ndjson instead (records-export/v1 on
+    /// stdout). For test servers only: real records go straight into medrec.
+    #[arg(short, long, value_name = "DIR")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DocumentsCmd {
+    /// The health record and the published documents, newest first
+    /// (document-list/v1). Lists without downloading. With --since or
+    /// --until, only published documents are listed: the health record has
+    /// no date of its own until it is built.
+    #[command(visible_alias = "ls")]
+    List {
+        #[command(flatten)]
+        org: OrgArg,
+        #[command(flatten)]
+        range: pk_cli_documents::RangeArgs,
+    },
+    /// Save one document (`documents download <ID> [-o <PATH>]`, `-o -`
+    /// for stdout, without -o its own name in the current directory) or
+    /// every one (`--all [-o <DIR>]`). Downloading a published document
+    /// marks it read on the portal, as the portal's own download does.
+    #[command(visible_alias = "get")]
+    Download {
+        #[command(flatten)]
+        org: OrgArg,
+        /// A document id from `documents list` (`ccda` is the health record).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Every document, into the directory -o names.
+        #[arg(long)]
+        all: bool,
+        /// The file (one document; `-` for stdout) or the directory (--all).
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
 }
 
 /// `ecw api GET <PATH>`: read-only, so the method is GET alone.

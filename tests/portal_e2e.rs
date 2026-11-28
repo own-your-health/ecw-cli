@@ -318,7 +318,7 @@ const WHO: [&str; 4] = ["--profile", "home", "--org", "clinic"];
 
 /// The synthetic patient's id, as ecw derives it for the test practice.
 fn patient() -> String {
-    ecw::records::patient_id("https://example.ecwcloud.com/portal1", "2.999.1", "E-0001")
+    ecw::records::patient_id("/portal1", "2.999.1", "E-0001")
 }
 
 fn skips(trailer: &Value) -> Vec<(String, String)> {

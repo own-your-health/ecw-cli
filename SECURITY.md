@@ -35,7 +35,9 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   document (`documents download`, `records export`) marks it read on the
   portal, as the portal's own download does. No message, payment, form or
   setting.
-- Sends a record or its contents anywhere but stdout or a file you name.
+- Sends a record or its contents anywhere but stdout, a file or directory
+  you name, or, for `documents download` without `-o`, the current
+  directory.
 - Takes a password on the command line.
 
 ## Tests

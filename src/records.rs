@@ -134,8 +134,12 @@ pub fn is_ccda(bytes: &[u8]) -> bool {
     head.contains("<ClinicalDocument")
 }
 
+/// The OID of US Social Security numbers.
+const SSN_OID: &str = "2.16.840.1.113883.4.1";
+
 /// The patient's identifier in the C-CDA: `recordTarget/patientRole`'s
-/// first `id` with an `extension`, as `(root, extension)`.
+/// first `id` with an `extension` that is not a Social Security number, as
+/// `(root, extension)`.
 pub fn ccda_patient_identifier(xml: &str) -> Option<(String, String)> {
     let role = xml.find("<patientRole")?;
     let rest = &xml[role..];
@@ -146,11 +150,13 @@ pub fn ccda_patient_identifier(xml: &str) -> Option<(String, String)> {
         let tag_start = at + i;
         let tag_end = rest[tag_start..].find('>').map(|e| tag_start + e)?;
         let tag = &rest[tag_start..tag_end];
-        if let Some(ext) = attr(tag, "extension")
+        let root = attr(tag, "root").unwrap_or_default().trim().to_string();
+        let ext = attr(tag, "extension")
             .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-        {
-            return Some((attr(tag, "root").unwrap_or_default().trim().to_string(), ext));
+            .filter(|e| !e.is_empty());
+        // A Social Security number is not the practice's id for the person.
+        if let (Some(ext), false) = (ext, root == SSN_OID) {
+            return Some((root, ext));
         }
         at = tag_end;
     }
@@ -158,12 +164,20 @@ pub fn ccda_patient_identifier(xml: &str) -> Option<(String, String)> {
 }
 
 /// The patient's id: `e` and the first 24 hex digits of SHA-256 over the
-/// portal and the C-CDA's patient identifier, each written with its
-/// length. A practice's ids repeat across practices, so the portal is part
-/// of it (health-records/v1 §1.3). Persisted identity: never change it.
-pub fn patient_id(portal: &str, root: &str, extension: &str) -> String {
+/// C-CDA's patient identifier, each part written with its length (health-
+/// records/v1 §1.3). The identifier's `root` is the practice's own assigning
+/// authority, so with it the id is unique across practices and survives a
+/// move of the portal to another host. Without a `root`, the portal's path
+/// (`/portal<N>`, the practice's portal number) stands in for it.
+/// Persisted identity: never change it.
+pub fn patient_id(portal_context: &str, root: &str, extension: &str) -> String {
+    let scope = if root.is_empty() {
+        ("portal", portal_context)
+    } else {
+        ("root", root)
+    };
     let mut h = Sha256::new();
-    for part in ["ecw-patient", portal, root, extension] {
+    for part in ["ecw-patient", scope.0, scope.1, extension] {
         h.update(format!("{}:", part.len()));
         h.update(part.as_bytes());
     }
@@ -498,9 +512,42 @@ pub fn fetch_document(reader: &mut Reader, doc: &PortalDoc) -> Result<(Vec<u8>, 
     let declared = doc
         .declared_type()
         .or_else(|| pk_cli_documents::sniff(&answer.body).map(str::to_string));
-    pk_cli_documents::verify_download(&answer.body, declared.as_deref()).map_err(FetchError::Verify)?;
+    verify(&answer.body, declared.as_deref()).map_err(FetchError::Verify)?;
     let ct = content_type(answer.content_type.as_deref(), &answer.body, &doc.docname);
     Ok((answer.body, ct))
+}
+
+/// The binary formats a published document comes in that
+/// `pk_cli_documents::verify_download` has no signature for, with theirs.
+const MORE_MAGIC: &[(&[&str], &[&[u8]])] = &[
+    (&["gif"], &[b"GIF87a", b"GIF89a"]),
+    (&["bmp"], &[b"BM"]),
+    (&["docx", "xlsx", "pptx", "zip"], &[b"PK\x03\x04"]),
+    (&["doc", "xls", "ppt"], &[b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"]),
+];
+
+/// The bytes checked against the type the file's name declares:
+/// `verify_download` for what it knows, the signatures above for the rest.
+/// A `.htm` file is checked as `html`.
+pub fn verify(bytes: &[u8], declared: Option<&str>) -> Result<(), CliError> {
+    let declared = declared.map(str::to_ascii_lowercase);
+    if let Some(d) = declared.as_deref() {
+        if let Some((_, magics)) = MORE_MAGIC.iter().find(|(names, _)| names.contains(&d)) {
+            return if magics.iter().any(|m| bytes.starts_with(m)) {
+                Ok(())
+            } else {
+                Err(CliError::Upstream(format!(
+                    "the portal's answer is not the .{d} file it names ({} bytes)",
+                    bytes.len()
+                )))
+            };
+        }
+    }
+    let label = match declared.as_deref() {
+        Some("htm") => Some("html"),
+        other => other,
+    };
+    pk_cli_documents::verify_download(bytes, label)
 }
 
 /// The file's type: the bytes' own signature first, then the portal's
@@ -737,7 +784,7 @@ pub fn pull(reader: &mut Reader, org: &Org, home: Option<&str>) -> Result<Pulled
     let (root, ext) = ccda_patient_identifier(&xml)
         .ok_or_else(|| CliError::Upstream("the portal's health record names no patient id".into()))?;
     Ok(Pulled {
-        patient_id: patient_id(&org.portal.url(""), &root, &ext),
+        patient_id: patient_id(org.portal.context(), &root, &ext),
         ccda,
         practice_name,
     })
@@ -847,7 +894,7 @@ mod tests {
     #[test]
     fn the_patient_identifier_is_the_patient_roles_first_extension() {
         let xml = r#"<ClinicalDocument><recordTarget><patientRole>
-            <id root="2.16.840.1.113883.4.1" nullFlavor="UNK"/>
+            <id root="2.16.840.1.113883.4.1" extension="000-00-0000"/>
             <id root="1.2.3" extension="E-0001"/>
             <id root="1.2.4" extension="E-0002"/>
             </patientRole></recordTarget></ClinicalDocument>"#;
@@ -857,11 +904,17 @@ mod tests {
 
     #[test]
     fn the_patient_id_is_a_digest_of_the_portal_and_identifier() {
-        let a = patient_id("https://example.ecwcloud.com/portal1", "1.2.3", "E-0001");
+        let a = patient_id("/portal1", "1.2.3", "E-0001");
         assert!(a.starts_with('e') && a.len() == 25, "{a}");
         assert!(!a.contains("E-0001"));
-        assert_eq!(a, patient_id("https://example.ecwcloud.com/portal1", "1.2.3", "E-0001"));
-        assert_ne!(a, patient_id("https://example.ecwcloud.com/portal2", "1.2.3", "E-0001"));
+        // The practice's root scopes it; the portal does not, when there is one.
+        assert_eq!(a, patient_id("/portal2", "1.2.3", "E-0001"));
+        assert_ne!(a, patient_id("/portal1", "1.2.4", "E-0001"));
+        // Without a root, the portal number does.
+        assert_ne!(
+            patient_id("/portal1", "", "E-0001"),
+            patient_id("/portal2", "", "E-0001")
+        );
         // Lengths keep the parts from running together.
         assert_ne!(patient_id("p", "1.2", "3E"), patient_id("p", "1.23", "E"));
     }
@@ -938,6 +991,18 @@ mod tests {
         let one = d.id();
         d.docname = "y.pdf".into();
         assert_ne!(one, d.id());
+    }
+
+    #[test]
+    fn binary_formats_verify_by_their_signatures() {
+        assert!(verify(b"PK\x03\x04rest", Some("docx")).is_ok());
+        assert!(verify(b"GIF89a\x01\x00", Some("GIF")).is_ok());
+        assert!(verify(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1..", Some("doc")).is_ok());
+        assert!(verify(b"<html><body>Error</body></html>", Some("docx")).is_err());
+        assert!(verify(b"<html><body>Error</body></html>", Some("gif")).is_err());
+        assert!(verify(b"<html><body>A page</body></html>", Some("htm")).is_ok());
+        assert!(verify(b"<html><body>Error</body></html>", Some("pdf")).is_err());
+        assert!(verify(b"%PDF-1.4", Some("pdf")).is_ok());
     }
 
     #[test]

@@ -104,14 +104,18 @@ once, on the new session, without another sign-in.
 
 The patient's identifier is the C-CDA's `recordTarget/patientRole/id` with
 an `extension`: the practice's own id for the patient, with its `root`.
-ecw never emits it. The patient's id in the stream, `patients list` and
-`--patient` is derived from it (health-records/v1 §1.3): `e` and the first
-24 hex digits of SHA-256 over `ecw-patient`, the portal's root
-(`https://<host>/portal<N>`), the `root` and the `extension`, each written
-as its length, a colon and itself. A practice's ids repeat across
-practices, so the portal is part of it. It names the person at the
-practice, so every login that sees the same record gets the same id. This
-derivation is persisted identity: a change files every patient again.
+ecw never emits it. ecw skips an `id` whose `root` is the Social Security
+number OID (`2.16.840.1.113883.4.1`). The patient's id in the stream,
+`patients list` and `--patient` is derived from it (health-records/v1
+§1.3): `e` and the first 24 hex digits of SHA-256 over `ecw-patient`,
+`root`, the identifier's `root` and its `extension`, each written as its
+length, a colon and itself. The `root` is the practice's own assigning
+authority, which keeps ids from repeating across practices, and it does not
+change when the portal moves to another host. An identifier with no `root`
+takes `portal` and the portal's path (`/portal<N>`) in its place. It names
+the person at the practice, so every login that sees the same record gets
+the same id. This derivation is persisted identity: a change files every
+patient again.
 
 ### Documents
 

@@ -33,6 +33,11 @@ pub fn check_args(cmd: &Command, json: bool) -> Result<(), CliError> {
                     }
                 }
             } else {
+                if json && output.as_deref() == Some(Path::new("-")) {
+                    return Err(CliError::Usage(
+                        "-o - writes the document to stdout, which is the output; drop --json".into(),
+                    ));
+                }
                 if id.as_deref().is_none_or(|i| i.trim().is_empty()) {
                     return Err(CliError::Usage("give a document id from `documents list`".into()));
                 }
@@ -161,9 +166,7 @@ fn export(
     if !finished.trailer.complete {
         // The trailer carries the error; exit without a second document.
         if let Some(e) = &finished.trailer.error {
-            if !quiet {
-                eprintln!("error: {} (the stream ends incomplete)", e.message);
-            }
+            eprintln!("error: {} (the stream ends incomplete)", e.message);
         }
         let _ = std::io::stdout().flush();
         std::process::exit(incomplete_exit(&finished));

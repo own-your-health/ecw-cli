@@ -48,8 +48,7 @@ pub enum Command {
     /// your own (org-list/v1).
     #[command(subcommand)]
     Orgs(OrgsCmd),
-    /// The patient a portal login is: its id in the practice's records
-    /// (patient-list/v1).
+    /// The patient a portal login is (patient-list/v1).
     #[command(subcommand)]
     Patients(PatientsCmd),
     /// The patient's records as a records-stream/v1 NDJSON stream.
@@ -188,8 +187,8 @@ pub struct OrgAddArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PatientsCmd {
-    /// The login's patient: the id the health record names. Reads the
-    /// health record to find it.
+    /// The login's patient, under an id derived from the health record's
+    /// patient identifier. Reads the health record to find it.
     #[command(visible_alias = "ls")]
     List(OrgArg),
 }
@@ -229,7 +228,9 @@ pub struct ExportArgs {
 #[derive(Subcommand, Debug)]
 pub enum DocumentsCmd {
     /// The health record and the published documents, newest first
-    /// (document-list/v1). Lists without downloading.
+    /// (document-list/v1). Lists without downloading. With --since or
+    /// --until, only published documents are listed: the health record has
+    /// no date of its own until it is built.
     #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]

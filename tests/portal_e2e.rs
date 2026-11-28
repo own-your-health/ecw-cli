@@ -4,6 +4,7 @@
 //! portal is a server on 127.0.0.1.
 
 mod support;
+mod support_bin;
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -51,7 +52,7 @@ impl Env {
     }
 
     fn ecw(&self) -> Command {
-        let mut cmd = Command::cargo_bin("ecw").unwrap();
+        let mut cmd = support_bin::command();
         cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
             .env("XDG_CONFIG_HOME", &self.config)
             .env("ECW_TEST_PORTAL_ROOT", &self.mock.root)

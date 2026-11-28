@@ -1,7 +1,7 @@
 BIN := ecw
 CARGO ?= cargo
 
-.PHONY: build release test lint fmt fmt-check clean install deps smoke verify dev
+.PHONY: build release test lint fmt fmt-check clean install deps smoke verify dev dogfood
 
 # Every target that produces a binary signs it (cli-common's dev-sign.sh), so
 # the code identity stays stable between builds. ecw keeps one keychain item,
@@ -75,3 +75,11 @@ if [ -x "$$HOME/Dev/cli-common/scripts/dev-sign.sh" ]; then \
 	"$$HOME/Dev/cli-common/scripts/dev-sign.sh" "$(SIGN_TARGET)"; \
 else echo "cli-common/scripts/dev-sign.sh not found — $(SIGN_TARGET) left ad-hoc signed"; fi
 endef
+
+# The black-box tests against an installed ecw (default: the one on PATH),
+# on the synthetic mock portal: every command and error path of a release.
+dogfood:
+	@bin="$${ECW_TEST_BIN:-$$(command -v ecw)}"; \
+	test -n "$$bin" || { echo "dogfood: no ecw on PATH; install it or set ECW_TEST_BIN to its path" >&2; exit 1; }; \
+	echo "dogfood: testing $$bin"; \
+	ECW_TEST_BIN="$$bin" $(CARGO) test --test cli_surface --test portal_e2e

@@ -79,4 +79,7 @@ endef
 # The black-box tests against an installed ecw (default: the one on PATH),
 # on the synthetic mock portal: every command and error path of a release.
 dogfood:
-	ECW_TEST_BIN="$${ECW_TEST_BIN:-$$(command -v ecw)}" $(CARGO) test --test cli_surface --test portal_e2e
+	@bin="$${ECW_TEST_BIN:-$$(command -v ecw)}"; \
+	test -n "$$bin" || { echo "dogfood: no ecw on PATH; install it or set ECW_TEST_BIN to its path" >&2; exit 1; }; \
+	echo "dogfood: testing $$bin"; \
+	ECW_TEST_BIN="$$bin" $(CARGO) test --test cli_surface --test portal_e2e

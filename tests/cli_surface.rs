@@ -5,6 +5,8 @@
 //! `ECW_ORG` are cleared. `ECW_KEYCHAIN_SERVICE` is set, so the vault's key
 //! is a test file, never a keychain item.
 
+mod support_bin;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
@@ -40,7 +42,7 @@ fn configured() -> std::path::PathBuf {
 }
 
 fn ecw_in(config: std::path::PathBuf) -> Command {
-    let mut cmd = Command::cargo_bin("ecw").unwrap();
+    let mut cmd = support_bin::command();
     cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
         .env("XDG_CONFIG_HOME", config)
         // No test reaches a portal: a read that got past its checks would

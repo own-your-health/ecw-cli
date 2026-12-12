@@ -31,6 +31,8 @@ pub struct State {
     /// Every request line, in order.
     pub requests: Vec<String>,
     pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    /// Requests whose path holds the first are answered this much later.
+    pub slow: Option<(&'static str, std::time::Duration)>,
     /// The health record was asked for (`requestPHR.jsp`) on this session.
     pub requested: bool,
     /// The health record was built (`renderPHR.jsp`) after being asked for.
@@ -204,6 +206,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
     let meanwhile = state.lock().unwrap().meanwhile.take();
     if let Some(change) = meanwhile {
         change();
+    }
+    let slow = state.lock().unwrap().slow;
+    if let Some((_, by)) = slow.filter(|(path, _)| req.path.contains(path)) {
+        std::thread::sleep(by);
     }
     state
         .lock()

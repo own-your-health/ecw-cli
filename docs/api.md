@@ -60,9 +60,10 @@ path as the sign-in's home page (`auth status` shows it).
 
 The session is the `JSESSIONID` cookie (with `logintoken` and the gateway's
 affinity cookie). ecw keeps the cookies in the vault and writes them back
-after every read. An ended session answers a page with a redirect to the
-sign-in page; ecw then signs in again once with the stored password and
-repeats the read.
+after a read, only over the sign-in the run started with, and no more in a run
+once another process held the lock past the wait. An ended session answers a
+page with a redirect to the sign-in page; ecw then signs in again once with the
+stored password and repeats the read.
 
 The sign-in page itself always shows the sign-in form, signed in or not,
 so a read of it (or of `/`) looks like an ended session every time. Read a

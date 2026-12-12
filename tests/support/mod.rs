@@ -30,6 +30,7 @@ pub struct State {
     pub sign_ins: usize,
     /// Every request line, in order.
     pub requests: Vec<String>,
+    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// The health record was asked for (`requestPHR.jsp`) on this session.
     pub requested: bool,
     /// The health record was built (`renderPHR.jsp`) after being asked for.
@@ -59,7 +60,8 @@ impl Mock {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                handle(stream, &shared, &counter);
+                let (shared, counter) = (shared.clone(), counter.clone());
+                std::thread::spawn(move || handle(stream, &shared, &counter));
             }
         });
         Mock {
@@ -87,6 +89,13 @@ impl Mock {
 
     pub fn no_record(&self) {
         self.state.lock().unwrap().no_record = true;
+    }
+
+    /// What another ecw does while the next request is being answered. It runs
+    /// on the mock's thread, where a failed assertion fails no test: send what it
+    /// found back.
+    pub fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some(Box::new(change));
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -192,6 +201,10 @@ fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], bod
 
 fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
     let Some(req) = read_request(&mut stream) else { return };
+    let meanwhile = state.lock().unwrap().meanwhile.take();
+    if let Some(change) = meanwhile {
+        change();
+    }
     state
         .lock()
         .unwrap()

@@ -51,12 +51,12 @@ dev:
 # target/smoke-config with its key in a file there, and ECW_TEST_PORTAL_ROOT
 # points every practice at a closed local port.
 SMOKE_CONFIG := $(CURDIR)/target/smoke-config
-HERMETIC := ECW_KEYCHAIN_SERVICE=piekstra.ecw.hermetic-tests XDG_CONFIG_HOME=$(SMOKE_CONFIG) \
+HERMETIC := HOME=$(SMOKE_CONFIG)/home ECW_KEYCHAIN_SERVICE=piekstra.ecw.hermetic-tests XDG_CONFIG_HOME=$(SMOKE_CONFIG) \
 	ECW_TEST_PORTAL_ROOT=http://127.0.0.1:9/portal1
 smoke: build
 	@./target/debug/$(BIN) --version >/dev/null
-	@env -u ECW_PROFILE ./target/debug/$(BIN) info >/dev/null
-	@env -u ECW_PROFILE ./target/debug/$(BIN) completions bash >/dev/null
+	@./target/debug/$(BIN) info >/dev/null
+	@./target/debug/$(BIN) completions bash >/dev/null
 	@rm -rf "$(SMOKE_CONFIG)"
 	@$(HERMETIC) ./target/debug/$(BIN) -q profiles add smoke >/dev/null
 	@$(HERMETIC) ./target/debug/$(BIN) -q orgs add clinic --portal https://example.ecwcloud.com/portal1/ >/dev/null
@@ -64,7 +64,7 @@ smoke: build
 	@$(HERMETIC) ./target/debug/$(BIN) -q api GET /x --profile smoke --org clinic --json >/dev/null 2>&1; \
 		test $$? -eq 3 || { echo "smoke: a read without a sign-in did not exit 3"; exit 1; }
 	@for c in "auth login" "auth status" "auth logout" "auth reset" "profiles list" "profiles add" \
-		"profiles remove" "orgs list" "orgs add" "orgs remove" "orgs check" api "config path" "config show"; do \
+		"profiles rename" "profiles remove" "profiles leftovers" "orgs list" "orgs add" "orgs remove" "orgs check" api "config path" "config show"; do \
 		./target/debug/$(BIN) $$c --help >/dev/null || exit 1; done
 	@echo "smoke ok"
 

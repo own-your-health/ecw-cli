@@ -26,3 +26,6 @@ The rules: field names, types and codes may follow the portal's contract;
 the values, and which items there are and in what order, are invented
 without looking at any household's records. `tests/no_personal_data.rs`
 checks every tracked file for the shapes personal data takes.
+
+`written-by-v0.1.0.json` is a config, vault and vault key that v0.1.0's own code
+wrote, with dummy values: the mock's account and a made-up vault key.

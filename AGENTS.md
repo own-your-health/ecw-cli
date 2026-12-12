@@ -31,10 +31,17 @@ patient portal, for medrec (`medrec import --from ecw`). Rust, on cli-common
 
 ## Profiles and practices
 
-Every command that uses a sign-in needs `--profile` (`ECW_PROFILE`) and
-`--org` (`ECW_ORG`). There is no default and a lone one is never picked: a
-missing one is exit 2 naming the configured ones. The vault entry is
-`<profile>/<org>`.
+Every command that uses a sign-in needs `--profile` and `--org`
+(`pk_med_records::require_profile`, medical-common DESIGN.md §1.1). There is no
+default, no environment variable names one, and a lone one is never picked: a
+missing one is exit 2 naming the configured ones.
+
+The vault entry is `<storage name>/<org>` (`StoredProfile::storage()`), never the
+profile's name, which a rename changes. Every write and removal of a sign-in
+goes through `LoginStore::lock`, which is not re-entrant. A read stores its
+sign-in back with `put_back` only, over the sign-in it started with. Only
+`Held::Lost` may be replaced or removed unread: an error is a keychain that did
+not give the key, and stops a command with nothing changed.
 
 ## The portal
 
@@ -49,3 +56,6 @@ at most once per command (`Reader`).
 and `ECW_TEST_PORTAL_ROOT` points every practice at the mock portal in
 `tests/support` (127.0.0.1). Nothing a test runs opens a window or a
 dialog.
+
+`tests/profile_required.rs` has every command, with whether it needs a login
+(pk-med-records' `command_tests!`). A new command is added to its table.

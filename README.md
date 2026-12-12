@@ -85,9 +85,9 @@ ecw records export --profile adult1 --org clinic --ndjson > records.ndjson
 #    or straight into medrec: medrec import --from ecw ...
 ```
 
-Every command that uses a sign-in takes `--profile` (or `ECW_PROFILE`) and
-`--org` (or `ECW_ORG`). Neither has a default, and a lone profile or
-practice is never picked for you.
+Every command that uses a sign-in takes `--profile` and `--org`. Neither has a
+default, no environment variable names one, and a lone profile or practice is
+never picked for you.
 
 ## What needs a person, and how long a sign-in lasts
 
@@ -107,7 +107,7 @@ practice is never picked for you.
 
 | Command | What it does |
 |---|---|
-| `profiles list\|add\|remove` | The logins (`profile-list/v1`). Removing one removes its stored sign-ins |
+| `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its stored sign-ins |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
 | `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |
@@ -118,8 +118,17 @@ practice is never picked for you.
 | `api GET <PATH>` | One read on the portal as the profile; the answer as the portal sends it |
 | `config path\|show`, `info`, `completions`, `self-update` | As in every family CLI |
 
-`--json` gives one JSON document per command. Exit codes: 0 ok, 2 usage,
-3 sign-in, 4 not found, 5 the portal, 6 confirmation needed.
+`--json` gives one JSON document per command.
+
+| Exit code | When |
+| --- | --- |
+| 0 | ok |
+| 1 | other errors. From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 2 | usage |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 4 | not found |
+| 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
+| 6 | a destructive command (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
 
 The health record is what the portal's "Personal Health Record" page
 offers: the practice's summary of problems, medications, allergies, results,
@@ -137,6 +146,56 @@ portal's own visit notes, messages and statements are not exported.
   build of ecw asks the keychain once.
 - `ecw` sends the password only to the configured portal's host on
   eClinicalWorks' domains, and the cookies only to that portal.
+
+### Profiles
+
+What ecw keeps for a profile is a sign-in per practice, the vault entry `<storage name>/<practice>`.
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a profile removed and
+added again, or a config made anew, starts signed out.
+
+`profiles leftovers` lists what is kept that no profile in this config has, and
+`--remove <STORAGE_NAME>` deletes one after asking. Another `--config` of yours
+may still use a listed one.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+A command that renews its sign-in, or reads with it, stores it back only over
+the one it started with: never over a newer sign-in, and not for a profile that
+was removed meanwhile. When it cannot, the command goes on with a warning.
+
+`profiles remove` removes the profile's sign-ins at the practices in this
+config. One stored through another `--config`, at a practice this one does not
+have, is in `profiles leftovers` after.
+
+### Upgrading
+
+Nothing to do for sign-ins: the profiles you have keep their names,
+sign-ins and settings. Scripts change where they relied on one of these:
+
+- `ECW_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
+  remove` of one that is not is exit 2 (it was 4). A setup step that may run
+  twice checks `profiles list --json` first.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+- `ECW_ORG` is not read either. Pass `--org`.
+- `auth login` asks the keychain before it reads the password.
+- A read whose renewed sign-in could not be stored succeeds with a warning. It
+  failed.
+
+Going back to v0.1.0 works until a profile is added or renamed. After that
+v0.1.0 refuses the config (exit 1, "was written by a newer version") and
+changes nothing. Before going back, remove each profile added since and rename
+each renamed one back, with this release. A profile removed for this is added
+and signed in again there.
 
 ## License
 

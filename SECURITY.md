@@ -18,16 +18,26 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   documents, each with the page's CSRF token.
   `ecw api` is held to GET, under the portal's root, checked before
   anything is sent.
-- Stores one vault entry per profile and practice, `<profile>/<org>`: the
+- Stores one vault entry per profile and practice, `<storage name>/<org>`: the
   user name, the password, the session's cookies, the path of the page the
   sign-in landed on, and two times. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/ecw/vault/`, with one key in the keychain (service
   `piekstra.ecw`, account `vault-key`). A secret never goes on a command
   line or into a log, and no error quotes an answer's body.
-- The config file (`0600`) holds the profile names and the practices'
+- The config file (`0600`) holds the profile names, their storage names and the practices'
   portal addresses: no secret, no user name, no record.
-- `auth logout`, `profiles remove` and `auth reset` remove what they name.
+- Every write and removal of a sign-in holds one lock,
+  `~/.config/ecw/token-refresh.lock`. A command stores a renewed sign-in only
+  over the one it started with.
+- `auth logout` and `profiles remove` remove what they name and need no vault
+  key. With the keychain out of reach both stop with nothing removed. `auth
+  reset` removes every sign-in and the vault key, for every `--config`, since
+  all of them share the vault. `profiles leftovers` lists what is kept under a
+  storage name that no profile in the config has, and `--remove` deletes it
+  after asking. The portal is not told of a removal.
+- A keychain dialog that is denied stops `auth login` before the password is
+  read, with nothing changed. While it is open, the command waits.
 
 ## What ecw never does
 

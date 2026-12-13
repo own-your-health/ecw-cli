@@ -953,7 +953,10 @@ fn a_step_of_the_persons_is_named_at_once() {
         json_of(&out)["error"]["remedy"].as_str().unwrap().to_string()
     };
     let first = remedy();
-    assert!(first.contains("ecw auth retry --profile home --org clinic"), "{first}");
+    assert!(
+        first.contains("ecw auth retry --profile home --org clinic") && first.contains("a code each time"),
+        "{first}"
+    );
     assert_eq!(remedy(), first);
     assert_eq!(w.mock.sign_ins(), 2);
 }

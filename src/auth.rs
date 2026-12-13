@@ -162,9 +162,12 @@ fn way_on(profile: &ProfileName, org: &str, block: &PasswordBlock) -> String {
             "wait, or reset the password on the portal's own sign-in page or with the practice; then {new}, or with the \
              same password {retry}"
         ),
-        (Why::NeedsPerson, None) => {
-            format!("sign in on the portal's own page first; then {retry}, or with another password, {new}")
-        }
+        // A code at every sign-in: each try would send another one.
+        (Why::NeedsPerson, None) => format!(
+            "sign in on the portal's own page and finish what it asks. Once it asks for nothing more, {retry}, or \
+             with another password, {new}. If it asks for a code each time, turn that off there first, or read the \
+             account on that page"
+        ),
         (Why::OutcomeUnknown, None) => format!("{retry} sends it once more; with another password, {new}"),
     }
 }

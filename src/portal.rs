@@ -537,8 +537,9 @@ impl Client {
                         ))
                         .because(Why::NeedsPerson.reason())
                         .with_remedy(
-                            "sign in on the portal's own page and do the step it asks for, then sign in here again: \
-                             `ecw auth login --overwrite` with the profile and practice",
+                            "sign in on the portal's own page and finish what it asks. Once it asks for nothing more, \
+                             `ecw auth login --overwrite` with the profile and practice. If it asks for a code each \
+                             time, turn that off there first, or read the account on that page",
                         ),
                     ));
                 }

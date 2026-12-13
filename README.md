@@ -98,8 +98,10 @@ never picked for you.
   by itself. A sign-in therefore lasts until the password changes or the
   portal locks the account.
 - If the portal ever answers a sign-in with a step for a person (a code, new
-  terms to accept), ecw stops with exit 3 and says so; do that step on the
-  portal's own page, then sign in again.
+  terms to accept), ecw stops with exit 3 and says so. Do that step on the
+  portal's own page and, once it asks for nothing more, sign in again. If it
+  asks for a code each time, turn that off there first, or read the account on
+  that page.
 - Several failed sign-ins lock a portal account, so ecw stops sending the stored
   password by itself once the portal refuses it, says that the account is locked,
   asks for another step, or twice in a row gives no readable answer (the second time at least 15 minutes

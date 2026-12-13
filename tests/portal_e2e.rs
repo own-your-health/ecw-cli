@@ -903,7 +903,9 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         assert_eq!(w.mock.sign_ins(), 4);
         let (after, _, status) = read_then_status(&w);
         assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
-        retry().code(2);
+        // Nothing is left to retry, and nothing is sent.
+        assert_eq!(json_of(&retry().success())["signed_in"], true);
+        assert_eq!(w.mock.sign_ins(), 4);
     }
 
     let w = signed_in();

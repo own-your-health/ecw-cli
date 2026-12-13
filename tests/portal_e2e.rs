@@ -561,6 +561,9 @@ fn a_failed_sign_in_mid_export_is_the_runs_only_one() {
     assert_eq!(env.mock.sign_ins(), 2, "the stored sign-in, then one attempt");
     let l = lines(&out);
     assert_eq!(l.last().unwrap()["complete"], false);
+    let files = |r: &String| r.contains("ftpdataservlet");
+    let asked = env.mock.requests().iter().filter(|r| files(r)).count();
+    assert_eq!(asked, 1, "no other document was asked for");
 }
 
 #[test]
@@ -860,13 +863,22 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         }
         assert_eq!(w.mock.sign_ins(), 2, "the sign-in and one try: {why}");
 
-        // A person clears it: not without being asked, and then it works again.
-        set(|s| (s.password, s.locked, s.no_answer) = (None, false, false));
+        // A person has it sent once more: not without being asked, and the record
+        // stays while nothing judges the password.
+        set(|s| (s.password, s.locked, s.no_answer, s.sign_in_broken) = (None, false, false, true));
         w.ecw().args(["auth", "retry"]).args(WHO).assert().code(6);
         assert_eq!(w.mock.sign_ins(), 2);
-        let retry = || w.ecw().args(["auth", "retry", "--force"]).args(WHO).assert();
-        retry().success();
+        let retry = || w.ecw().args(["auth", "retry", "--force", "--json"]).args(WHO).assert();
+        retry().code(5);
         assert_eq!(w.mock.sign_ins(), 3);
+        let (stopped, said, after) = read_then_status(&w);
+        assert_eq!((stopped, said), (Some(3), reason.into()));
+        assert_eq!(after["password_block"], status["password_block"]);
+        assert_eq!(w.mock.sign_ins(), 3);
+
+        set(|s| s.sign_in_broken = false);
+        assert_eq!(json_of(&retry().success())["org"], "clinic");
+        assert_eq!(w.mock.sign_ins(), 4);
         let (after, _, status) = read_then_status(&w);
         assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
         retry().code(2);

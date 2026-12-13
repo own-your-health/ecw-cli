@@ -289,7 +289,7 @@ fn download_all(reader: &mut Reader, dir: &Path, json: bool) -> Result<(), CliEr
                 crate::fsutil::write_private(&path, &bytes)?;
                 done.push(saved(&doc, &path, bytes.len()));
             }
-            Err(e) if e.error().is_auth() => return Err(e.into_error()),
+            Err(e) if reader.over(e.error()) => return Err(e.into_error()),
             Err(e) => {
                 let code = e.code();
                 skipped.push(SkippedDocument::new(doc.id.clone(), e.error().message()).with_code(code));

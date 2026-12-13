@@ -62,6 +62,10 @@ What an answer to step 4 says of a stored password:
 | none after the request went out, the sign-in page, or another answer with no redirect | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
 | 429, a 5xx, no connection, a failure in steps 1 to 3 | sends it: the password was not judged |
 
+Within one command the first sign-in that fails is the last: every later request
+of the command gets that failure, and nothing more is sent. An export ends
+incomplete there.
+
 A good sign-in lands on `<root>/jsp/jspnew/dashboard.jsp`; ecw keeps that
 path as the sign-in's home page (`auth status` shows it).
 

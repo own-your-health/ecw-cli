@@ -100,11 +100,11 @@ never picked for you.
 - If the portal ever answers a sign-in with a step for a person (a code, new
   terms to accept), ecw stops with exit 3 and says so; do that step on the
   portal's own page, then sign in again.
-- Several failed sign-ins lock a portal account, so ecw sends the stored password
-  by itself only until a try does not sign in. When the portal refuses it or
-  says that the account is locked, no later command sends it again (exit 3).
-  After a try without an answer one command may send it once more, 15 minutes
-  later. `auth status` says what happened. `auth login --overwrite` stores the
+- Several failed sign-ins lock a portal account, so ecw stops sending the stored
+  password by itself once the portal refuses it, says that the account is locked,
+  or twice in a row gives no readable answer (the second time at least 15 minutes
+  after the first). Commands are exit 3 then. A rate limit, a server error or no
+  connection does not count. `auth status` says what happened. `auth login --overwrite` stores the
   account's current password and goes on; `auth retry` sends the stored one once
   more.
 
@@ -130,7 +130,7 @@ never picked for you.
 | 0 | ok |
 | 1 | other errors. From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 2 | usage |
-| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. `password_refused` and `account_locked` are also the reasons when this command's own try gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 4 | not found |
 | 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
 | 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
@@ -201,8 +201,8 @@ sign-ins and settings. Scripts change where they relied on one of these:
 - `auth login` asks the keychain before it reads the password.
 - A read whose renewed sign-in could not be stored succeeds with a warning. It
   failed.
-- A stored password that did not sign in is not sent again by the next command.
-  Each one sent it again, which could lock the account. Going back to v0.1.0
+- A stored password that the portal refused, or that met a locked account, is not
+  sent again by the next command. Each one sent it again, which could lock the account. Going back to v0.1.0
   does that again.
 
 Going back to v0.1.0 works until a profile is added or renamed. After that

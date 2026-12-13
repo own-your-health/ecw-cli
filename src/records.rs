@@ -868,7 +868,7 @@ pub fn export<W: Write>(
                     ))?)?;
                     w.resource(&RawResource::from_value(&binary(&doc.id(), &ct, &bytes, &at))?)?;
                 }
-                Err(e) if e.error().is_auth() => return Err(e.into_error()),
+                Err(e) if reader.over(e.error()) => return Err(e.into_error()),
                 Err(e) => {
                     let code = e.code();
                     w.skip(Skip::resource("DocumentReference", doc.id(), code, e.error().message()));

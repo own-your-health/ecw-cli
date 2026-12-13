@@ -22,6 +22,9 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/portal/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// What happens while a request is being answered.
+pub type Change = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 pub struct State {
     /// The session id the last good sign-in issued.
@@ -30,7 +33,7 @@ pub struct State {
     pub sign_ins: usize,
     /// Every request line, in order.
     pub requests: Vec<String>,
-    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    pub meanwhile: Option<Change>,
     /// Requests whose path holds the first are answered this much later.
     pub slow: Option<(&'static str, std::time::Duration)>,
     /// The health record was asked for (`requestPHR.jsp`) on this session.

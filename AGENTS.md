@@ -51,7 +51,7 @@ first.
 
 Read `docs/api.md` before changing a request. Every failed sign-in counts
 toward the portal's lock: never retry a refused sign-in, and sign in again
-at most once per command (`Reader`).
+at most once per command (`Reader`, `src/reauth.rs`), failed or not.
 
 That sign-in runs inside `LoginStore::renew`, which reads the stored one again
 under the lock. The stored password goes through `send_password` only

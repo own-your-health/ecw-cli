@@ -9,14 +9,16 @@
 //! Redirects are followed here, one hop at a time, and only on the portal.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
 use base64::Engine;
-use pk_cli_core::{CliError, Reason};
+use pk_cli_core::CliError;
 use pk_cli_secrets::Secret;
 use reqwest::blocking::Client as Http;
 use reqwest::header::{HeaderMap, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+
+use crate::password_guard::{Unsigned, Why};
 
 /// What every request says it is. The portal serves its pages to a browser;
 /// this names ecw beside that.
@@ -30,6 +32,10 @@ const MAX_HOPS: usize = 6;
 
 /// The sign-in page under the portal root.
 pub const LOGIN_PAGE: &str = "/jsp/100mp/login_otp.jsp";
+
+/// The page a sign-in lands on (docs/api.md, "Signing in", seen live). It is
+/// what shows a session: the portal sends whoever has none to the sign-in page.
+pub const DASHBOARD: &str = "/jsp/jspnew/dashboard.jsp";
 
 /// The portal's key exchange: its sign-in script posts
 /// `action=getAesKeyForLogin` here and encrypts the password with the key
@@ -305,6 +311,8 @@ pub struct Client {
     root: String,
     http: Http,
     pub jar: Jar,
+    /// When every request has to be over, inside a renewal ([`Client::limit`]).
+    until: Option<Instant>,
 }
 
 impl Client {
@@ -322,6 +330,7 @@ impl Client {
             root: root.trim_end_matches('/').to_string(),
             http,
             jar,
+            until: None,
         })
     }
 
@@ -361,6 +370,13 @@ impl Client {
             && (u.path() == r.path() || u.path().starts_with(&format!("{}/", r.path().trim_end_matches('/'))))
     }
 
+    /// One time limit for all requests from here on, or the usual one for each
+    /// again. A renewal holds the lock, and has to be done before another run
+    /// gives up waiting for it.
+    pub fn limit(&mut self, limit: Option<Duration>) {
+        self.until = limit.map(|l| Instant::now() + l);
+    }
+
     /// One request, no redirect followed: the status, `Location` resolved
     /// against the URL, and the body.
     fn send(
@@ -370,12 +386,34 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<String>,
     ) -> Result<Raw, CliError> {
+        self.try_send(method, url, headers, body).map_err(|(_, e)| e)
+    }
+
+    /// [`send`](Self::send), and whether the request can have reached the portal.
+    fn try_send(
+        &mut self,
+        method: reqwest::Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<String>,
+    ) -> Result<Raw, (bool, CliError)> {
         if !self.owns(url) {
-            return Err(CliError::Upstream(format!(
-                "the portal pointed to `{url}`, off the practice's portal; ecw does not follow it"
-            )));
+            return Err((
+                false,
+                CliError::Upstream(format!(
+                    "the portal pointed to `{url}`, off the practice's portal; ecw does not follow it"
+                )),
+            ));
         }
         let mut req = self.http.request(method, url);
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let e = CliError::Upstream("the portal took too long to sign in again".into());
+                return Err((false, e));
+            }
+            req = req.timeout(left);
+        }
         if !self.jar.is_empty() {
             req = req.header(COOKIE, self.jar.header());
         }
@@ -387,9 +425,13 @@ impl Client {
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded; charset=UTF-8")
                 .body(b);
         }
-        let resp = req
-            .send()
-            .map_err(|e| CliError::Upstream(format!("could not reach the portal: {}", e.without_url())))?;
+        let resp = req.send().map_err(|e| {
+            let sent = !(e.is_connect() || e.is_builder());
+            (
+                sent,
+                CliError::Upstream(format!("could not reach the portal: {}", e.without_url())),
+            )
+        })?;
         let status = resp.status().as_u16();
         self.jar.take(resp.headers());
         let location = resp
@@ -404,19 +446,17 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         if resp.content_length().is_some_and(|n| n > MAX_BODY) {
-            return Err(CliError::Upstream(format!(
-                "the portal's answer is over {MAX_BODY} bytes"
-            )));
+            let e = format!("the portal's answer is over {MAX_BODY} bytes");
+            return Err((true, CliError::Upstream(e)));
         }
         let mut body = Vec::new();
         use std::io::Read;
         resp.take(MAX_BODY + 1)
             .read_to_end(&mut body)
-            .map_err(|e| CliError::Upstream(format!("reading the portal's answer: {e}")))?;
+            .map_err(|e| (true, CliError::Upstream(format!("reading the portal's answer: {e}"))))?;
         if body.len() as u64 > MAX_BODY {
-            return Err(CliError::Upstream(format!(
-                "the portal's answer is over {MAX_BODY} bytes"
-            )));
+            let e = format!("the portal's answer is over {MAX_BODY} bytes");
+            return Err((true, CliError::Upstream(e)));
         }
         Ok(Raw {
             status,
@@ -450,10 +490,94 @@ impl Client {
 
     /// Sign in with the account's user name and password, as the sign-in
     /// page does: the page (its cookies and form values), the key exchange,
-    /// the post, and the page its redirect leads to, which must not be the
-    /// sign-in form. The jar then holds the session. Returns that page's path
-    /// under the portal's root, without its query.
-    pub fn sign_in(&mut self, username: &Secret, password: &Secret) -> Result<String, CliError> {
+    /// the post, and the page its redirect leads to. That is the dashboard, or the
+    /// dashboard is read after it: only that shows a session, and a portal that
+    /// asks for a code, new terms or a new password lands elsewhere. The jar then
+    /// holds the session. Returns that page's path
+    /// under the portal's root, without its query. A failure says what it means
+    /// for a stored password (docs/api.md, "Signing in").
+    pub fn sign_in(&mut self, username: &Secret, password: &Secret) -> Result<String, Unsigned> {
+        let (form, pm) = self.sign_in_form(password).map_err(Unsigned::untried)?;
+        let unknown = |e| Unsigned::because(Why::OutcomeUnknown, e);
+        let login_url = self.url(LOGIN_PAGE).map_err(Unsigned::untried)?;
+        let referer = login_url.clone();
+        let Raw { status, location, .. } = self
+            .try_send(
+                reqwest::Method::POST,
+                &login_url,
+                &[("Referer", &referer)],
+                Some(login_body(&form, username.expose(), &pm)),
+            )
+            .map_err(|(sent, e)| if sent { unknown(e) } else { Unsigned::untried(e) })?;
+        match sign_in_outcome(status, location.as_deref()) {
+            SignInOutcome::Accepted(next) => {
+                let landed = self.get(&next).map_err(unknown)?;
+                if Client::signed_out(&landed) {
+                    return Err(unknown(CliError::Auth(
+                        "the portal answered the sign-in with its sign-in page again".into(),
+                    )));
+                }
+                let at = self.path_of(&landed.url);
+                if at == DASHBOARD && landed.status == 200 {
+                    return Ok(at);
+                }
+                let dashboard = self.url(DASHBOARD).map_err(unknown)?;
+                let shown = self.get(&dashboard).map_err(unknown)?;
+                if shown.status == 429 || shown.status >= 500 {
+                    return Err(unknown(CliError::Upstream(format!(
+                        "the portal answered {} for the page that shows a session",
+                        shown.status
+                    ))));
+                }
+                if shown.status != 200 || Client::signed_out(&shown) || self.path_of(&shown.url) != DASHBOARD {
+                    return Err(Unsigned::because(
+                        Why::NeedsPerson,
+                        CliError::Auth(format!(
+                            "the portal took the password and asks for another step before it signs in (its page {at})"
+                        ))
+                        .because(Why::NeedsPerson.reason())
+                        .with_remedy(
+                            "sign in on the portal's own page and finish what it asks. Once it asks for nothing more, \
+                             `ecw auth login --overwrite` with the profile and practice. If it asks for a code each \
+                             time, turn that off there first, or read the account on that page",
+                        ),
+                    ));
+                }
+                Ok(at)
+            }
+            SignInOutcome::Refused => Err(Unsigned::because(
+                Why::Refused,
+                CliError::Auth("the portal did not accept the user name or password".into())
+                    .because(Why::Refused.reason())
+                    .with_remedy(
+                        "check them on the portal's own sign-in page before trying again: repeated failures lock the \
+                     account",
+                    ),
+            )),
+            SignInOutcome::Locked => Err(Unsigned::because(
+                Why::Locked,
+                CliError::Auth("the portal says the account is locked after too many failed sign-ins".into())
+                    .because(Why::Locked.reason())
+                    .with_remedy(
+                        "unlock it on the portal's own sign-in page (Trouble logging in?) or by calling the practice",
+                    ),
+            )),
+            SignInOutcome::Unexpected(why) => {
+                let e = CliError::Upstream(format!("the portal's sign-in {why}"));
+                // A rate limit or a server error judged nothing.
+                Err(if status == 429 || status >= 500 {
+                    Unsigned::untried(e)
+                } else {
+                    unknown(e)
+                })
+            }
+        }
+    }
+
+    /// The first two steps of a sign-in: the page's form values, and the
+    /// password under the key the portal gives for it. Nothing of the password
+    /// is sent.
+    fn sign_in_form(&mut self, password: &Secret) -> Result<(LoginForm, String), CliError> {
         self.jar = Jar::default();
         let page = self.get(&self.url(LOGIN_PAGE)?)?;
         if page.status != 200 {
@@ -480,42 +604,7 @@ impl Client {
             )));
         }
         let (key, iv) = login_key(&String::from_utf8_lossy(&body))?;
-        let pm = encrypt_password(password.expose(), &key, &iv)?;
-
-        let login_url = self.url(LOGIN_PAGE)?;
-        let referer = login_url.clone();
-        let Raw { status, location, .. } = self.send(
-            reqwest::Method::POST,
-            &login_url,
-            &[("Referer", &referer)],
-            Some(login_body(&form, username.expose(), &pm)),
-        )?;
-        match sign_in_outcome(status, location.as_deref()) {
-            SignInOutcome::Accepted(next) => {
-                let landed = self.get(&next)?;
-                if is_login_page(&landed.text()) || is_login_url(&landed.url) {
-                    return Err(CliError::Auth(
-                        "the portal answered the sign-in with its sign-in page again".into(),
-                    ));
-                }
-                Ok(self.path_of(&landed.url))
-            }
-            SignInOutcome::Refused => Err(
-                CliError::Auth("the portal did not accept the user name or password".into())
-                    .because(Reason::CredentialRefused)
-                    .with_remedy(
-                        "check them on the portal's own sign-in page before trying again: repeated failures lock the \
-                     account",
-                    ),
-            ),
-            SignInOutcome::Locked => Err(CliError::Auth(
-                "the portal says the account is locked after too many failed sign-ins".into(),
-            )
-            .with_remedy(
-                "unlock it on the portal's own sign-in page (Trouble logging in?) or by calling the practice",
-            )),
-            SignInOutcome::Unexpected(why) => Err(CliError::Upstream(format!("the portal's sign-in {why}"))),
-        }
+        Ok((form, encrypt_password(password.expose(), &key, &iv)?))
     }
 
     /// POST a form to `url` as the portal's own scripts do (jQuery with the
@@ -568,6 +657,22 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Being offline judges no password: a connection that did not open sent
+    /// nothing, and one that closed without an answer may have.
+    #[test]
+    fn a_request_is_sent_only_over_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = Client::new(&root, Jar::default()).unwrap();
+        let url = format!("{root}/");
+        let mut post = || client.try_send(reqwest::Method::POST, &url, &[], Some("{}".into()));
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(post().err().unwrap().0);
+        server.join().unwrap();
+        // The listener went with the thread.
+        assert!(!post().err().unwrap().0);
+    }
 
     #[test]
     fn the_password_is_encrypted_as_the_page_does() {

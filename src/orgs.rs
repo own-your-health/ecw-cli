@@ -142,7 +142,7 @@ pub fn parse_name(name: &str) -> Result<String, CliError> {
     }
 }
 
-/// The practice a command reads: `--org` (or `ECW_ORG`), which must be
+/// The practice a command reads: `--org`, which must be
 /// configured. Never picked when not given, even when one is configured.
 pub fn resolve<'a>(given: Option<&str>, orgs: &'a Orgs) -> Result<(String, &'a Org), CliError> {
     let names = || orgs.keys().cloned().collect::<Vec<_>>().join(", ");

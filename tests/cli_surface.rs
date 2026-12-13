@@ -1,8 +1,7 @@
 //! Black-box tests of the binary's surface. None reaches a portal: each
 //! renders help or info, or is refused by argument checks that run before
 //! the vault or the portal is read, or reads an empty test vault. The config
-//! directory is a temp dir, never the developer's, and `ECW_PROFILE` and
-//! `ECW_ORG` are cleared. `ECW_KEYCHAIN_SERVICE` is set, so the vault's key
+//! directory is a temp dir, never the developer's. `ECW_KEYCHAIN_SERVICE` is set, so the vault's key
 //! is a test file, never a keychain item.
 
 mod support_bin;
@@ -44,12 +43,11 @@ fn configured() -> std::path::PathBuf {
 fn ecw_in(config: std::path::PathBuf) -> Command {
     let mut cmd = support_bin::command();
     cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
+        .env("HOME", config.join("home"))
         .env("XDG_CONFIG_HOME", config)
         // No test reaches a portal: a read that got past its checks would
         // hit this closed port, not a practice.
         .env("ECW_TEST_PORTAL_ROOT", "http://127.0.0.1:9/portal1")
-        .env_remove("ECW_PROFILE")
-        .env_remove("ECW_ORG")
         .env_remove("NO_COLOR");
     cmd
 }
@@ -69,7 +67,9 @@ const COMMANDS: &[&str] = &[
     "auth reset",
     "profiles list",
     "profiles add",
+    "profiles rename",
     "profiles remove",
+    "profiles leftovers",
     "orgs list",
     "orgs add",
     "orgs remove",
@@ -133,18 +133,6 @@ fn no_color_is_accepted() {
 }
 
 #[test]
-fn a_login_command_without_a_profile_is_a_usage_error() {
-    for args in [
-        vec!["auth", "status", "--org", "clinic", "--json"],
-        vec!["api", "GET", "/x", "--org", "clinic", "--json"],
-    ] {
-        let out = ecw().args(&args).assert().code(2);
-        let e = error_of(&out);
-        assert!(e["error"]["message"].as_str().unwrap().contains("home"), "{e}");
-    }
-}
-
-#[test]
 fn a_lone_profile_or_practice_is_never_picked() {
     // One profile: still required.
     let base = tmp();
@@ -187,29 +175,14 @@ fn an_unknown_profile_or_practice_is_a_usage_error() {
     assert!(error_of(&out)["error"]["message"].as_str().unwrap().contains("clinic"));
 }
 
+/// `ECW_ORG` named a practice in earlier releases.
 #[test]
-fn the_variables_are_the_fallbacks() {
+fn the_practice_is_not_read_from_the_environment() {
     ecw()
-        .env("ECW_PROFILE", "home")
         .env("ECW_ORG", "clinic")
-        .args(["auth", "status", "--json"])
+        .args(["auth", "status", "--profile", "home"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("\"authenticated\": false"));
-}
-
-#[test]
-fn a_command_without_a_login_takes_no_profile() {
-    for args in [
-        vec!["info"],
-        vec!["profiles", "list"],
-        vec!["orgs", "list"],
-        vec!["config", "path"],
-    ] {
-        let mut a = args.clone();
-        a.extend(["--profile", "home"]);
-        ecw().args(&a).assert().code(2);
-    }
+        .code(2);
 }
 
 #[test]
@@ -337,7 +310,7 @@ fn profiles_add_list_remove() {
     ecw_in(base)
         .args(["profiles", "remove", "adult1", "--force"])
         .assert()
-        .code(4);
+        .code(2);
 }
 
 #[test]

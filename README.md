@@ -85,9 +85,9 @@ ecw records export --profile adult1 --org clinic --ndjson > records.ndjson
 #    or straight into medrec: medrec import --from ecw ...
 ```
 
-Every command that uses a sign-in takes `--profile` (or `ECW_PROFILE`) and
-`--org` (or `ECW_ORG`). Neither has a default, and a lone profile or
-practice is never picked for you.
+Every command that uses a sign-in takes `--profile` and `--org`. Neither has a
+default, no environment variable names one, and a lone profile or practice is
+never picked for you.
 
 ## What needs a person, and how long a sign-in lasts
 
@@ -98,19 +98,27 @@ practice is never picked for you.
   by itself. A sign-in therefore lasts until the password changes or the
   portal locks the account.
 - If the portal ever answers a sign-in with a step for a person (a code, new
-  terms to accept), ecw stops with exit 3 and says so; do that step on the
-  portal's own page, then sign in again.
-- Several failed sign-ins lock a portal account. ecw signs in again at most
-  once per command and stops on a refused password.
+  terms to accept), ecw stops with exit 3 and says so. Do that step on the
+  portal's own page and, once it asks for nothing more, sign in again. If it
+  asks for a code each time, turn that off there first, or read the account on
+  that page.
+- Several failed sign-ins lock a portal account, so ecw stops sending the stored
+  password by itself once the portal refuses it, says that the account is locked,
+  asks for another step, or twice in a row gives no readable answer (the second time at least 15 minutes
+  after the first). Commands are exit 3 then. A rate limit, a server error or no
+  connection before the portal takes the password does not count; one on the
+  pages read after it counts as no readable answer. `auth status` says what happened. `auth login --overwrite` stores the
+  account's current password and goes on; `auth retry` sends the stored one once
+  more.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `profiles list\|add\|remove` | The logins (`profile-list/v1`). Removing one removes its stored sign-ins |
+| `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its sign-ins at the practices in this config |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
-| `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |
+| `auth login\|status\|retry\|logout\|reset` | The stored sign-in per profile and practice. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more). `authenticated` is false while that holds the password back; after `again_at` it does not. `retry` asks, then sends it once more (`auth-retry/v1`). With nothing to retry it sends nothing, is exit 0 and prints `"sent": false`; `signed_in` then says only that a sign-in is stored, not that the password was accepted |
 | `patients list` | The login's patient, under an id ecw derives from the health record's patient identifier (`patient-list/v1`) |
 | `records export --ndjson [--since D]` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
 | `documents list` | The health record and the published documents, newest first (`document-list/v1`); `--since`, `--until`, `--limit`. With `--since` or `--until`, only published documents |
@@ -118,8 +126,17 @@ practice is never picked for you.
 | `api GET <PATH>` | One read on the portal as the profile; the answer as the portal sends it |
 | `config path\|show`, `info`, `completions`, `self-update` | As in every family CLI |
 
-`--json` gives one JSON document per command. Exit codes: 0 ok, 2 usage,
-3 sign-in, 4 not found, 5 the portal, 6 confirmation needed.
+`--json` gives one JSON document per command.
+
+| Exit code | When |
+| --- | --- |
+| 0 | ok |
+| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 2 | usage |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 4 | not found |
+| 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
+| 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
 
 The health record is what the portal's "Personal Health Record" page
 offers: the practice's summary of problems, medications, allergies, results,
@@ -137,6 +154,76 @@ portal's own visit notes, messages and statements are not exported.
   build of ecw asks the keychain once.
 - `ecw` sends the password only to the configured portal's host on
   eClinicalWorks' domains, and the cookies only to that portal.
+
+### Profiles
+
+What ecw keeps for a profile is a sign-in per practice, the vault entry `<storage name>/<practice>`.
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a profile removed and
+added again, or a config made anew, starts signed out.
+
+`profiles leftovers` lists what is kept that no profile in this config has, and
+`--remove <STORAGE_NAME>` deletes one after asking. Another `--config` of yours
+may still use a listed one.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+A command signs in again under a lock and reads the stored sign-in again there,
+so it takes the session another command stored meanwhile, and a new password.
+After a read it stores the time of the read, and the cookies while the stored
+ones are those it read: not over another command's newer session, not over
+another sign-in, and not for a profile that was removed meanwhile; then it says
+nothing. When storing fails for another reason, such as a lock held too long, the
+command goes on with a warning.
+
+`profiles remove` removes the profile's sign-ins at the practices in this
+config. One stored through another `--config`, at a practice this one does not
+have, stays: the command says so, and `profiles leftovers` lists it.
+
+### Upgrading
+
+Nothing to do for sign-ins: the profiles you have keep their names,
+sign-ins and settings. Scripts change where they relied on one of these:
+
+- `ECW_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
+  remove` of one that is not is exit 2 (it was 4). A setup step that may run
+  twice checks `profiles list --json` first.
+- `profiles remove` removes the sign-ins at the practices in this config, and
+  says when one stays. It removed every one of the profile's.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+- `ECW_ORG` is not read either. Pass `--org`.
+- `auth login` asks the keychain before it reads the password.
+- `error.reason` for a refused password is `password_refused` (it was
+  `credential_refused`), and for a locked account `account_locked` (it had none).
+  Both stay exit 3, from `auth login` too.
+- A sign-in that lands on a page other than the dashboard, with no dashboard
+  after it, is exit 3, `password_needs_person`. It was taken for a sign-in.
+- `records export` ends incomplete and `documents download --all` stops, both
+  with exit 5, when ecw cannot sign in again partway for another reason than a
+  refusal (a server error, no connection). They skipped what was left and were
+  exit 0.
+- `auth status --json`: `authenticated` and `renews_itself` are false while the
+  stored password is held back. They were true whenever a sign-in was stored.
+- A read whose renewed sign-in could not be stored succeeds with a warning. It
+  failed.
+- A stored password that the portal refused, or that met a locked account, is not
+  sent again by the next command. Each one sent it again, which could lock the account. Going back to v0.1.0
+  does that again.
+
+Going back to v0.1.0 works until a profile is added or renamed. After that
+v0.1.0 refuses the config (exit 1, "was written by a newer version") and
+changes nothing. Before going back, remove each profile added since and rename
+each renamed one back, with this release. A profile removed for this is added
+and signed in again there.
 
 ## License
 

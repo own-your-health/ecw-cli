@@ -22,6 +22,9 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/portal/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// What happens while a request is being answered.
+pub type Change = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 pub struct State {
     /// The session id the last good sign-in issued.
@@ -30,6 +33,10 @@ pub struct State {
     pub sign_ins: usize,
     /// Every request line, in order.
     pub requests: Vec<String>,
+    pub meanwhile: Option<Change>,
+    pub on_request: Option<(&'static str, Change)>,
+    /// Requests whose path holds the first are answered this much later.
+    pub slow: Option<(&'static str, std::time::Duration)>,
     /// The health record was asked for (`requestPHR.jsp`) on this session.
     pub requested: bool,
     /// The health record was built (`renderPHR.jsp`) after being asked for.
@@ -42,6 +49,20 @@ pub struct State {
     /// after it fails with a server error.
     pub end_on_file: bool,
     pub sign_in_broken: bool,
+    /// A good sign-in lands on this page and not on the dashboard.
+    pub lands: Option<&'static str>,
+    /// The status the dashboard answers with, when it is not its page.
+    pub dashboard_status: Option<&'static str>,
+    /// The next `requestPHR.jsp` gives the session another id.
+    pub rotate_session: bool,
+    /// The portal takes the password and asks for a code: no session yet.
+    pub asks_for_code: bool,
+    /// The account's password now, when it is not [`PASSWORD`].
+    pub password: Option<&'static str>,
+    /// The portal says that the account is locked.
+    pub locked: bool,
+    /// Sign-in posts get no answer: the connection closes.
+    pub no_answer: bool,
 }
 
 pub struct Mock {
@@ -59,7 +80,8 @@ impl Mock {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                handle(stream, &shared, &counter);
+                let (shared, counter) = (shared.clone(), counter.clone());
+                std::thread::spawn(move || handle(stream, &shared, &counter));
             }
         });
         Mock {
@@ -87,6 +109,18 @@ impl Mock {
 
     pub fn no_record(&self) {
         self.state.lock().unwrap().no_record = true;
+    }
+
+    /// What another ecw does while the next request is being answered. It runs
+    /// on the mock's thread, where a failed assertion fails no test: send what it
+    /// found back.
+    pub fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some(Box::new(change));
+    }
+
+    /// [`meanwhile`](Self::meanwhile) for the next request to `path`.
+    pub fn on_request(&self, path: &'static str, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().on_request = Some((path, Box::new(change)));
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -192,6 +226,21 @@ fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], bod
 
 fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
     let Some(req) = read_request(&mut stream) else { return };
+    let meanwhile = state.lock().unwrap().meanwhile.take();
+    if let Some(change) = meanwhile {
+        change();
+    }
+    let due = {
+        let mut s = state.lock().unwrap();
+        s.on_request.take_if(|(path, _)| req.path.contains(*path))
+    };
+    if let Some((_, change)) = due {
+        change();
+    }
+    let slow = state.lock().unwrap().slow;
+    if let Some((_, by)) = slow.filter(|(path, _)| req.path.contains(path)) {
+        std::thread::sleep(by);
+    }
     state
         .lock()
         .unwrap()
@@ -226,13 +275,26 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             if state.lock().unwrap().sign_in_broken {
                 return respond(&mut stream, "500 Internal Server Error", &[], "");
             }
-            let good = req.form("nact").as_deref() == Some("1")
+            let (password, locked, no_answer) = {
+                let s = state.lock().unwrap();
+                (s.password.unwrap_or(PASSWORD), s.locked, s.no_answer)
+            };
+            if no_answer {
+                return;
+            }
+            let good = !locked
+                && req.form("nact").as_deref() == Some("1")
                 && req.form("token").as_deref() == Some("00000000-0000-0000-0000-000000aaaac3")
                 && req.form("loginUser").as_deref() == Some(USERNAME)
-                && req.form("passwordPM").is_some_and(|pm| decrypt(&pm) == PASSWORD)
+                && req.form("passwordPM").is_some_and(|pm| decrypt(&pm) == password)
                 && req.form("pwdStore").is_none();
+            if good && state.lock().unwrap().asks_for_code {
+                let step = "/portal1/jsp/jspnew/template.jsp?templateUrl=verifycode";
+                return respond(&mut stream, "302 Found", &[("Location", step.to_string())], "");
+            }
             if good {
                 let session = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
+                let lands = state.lock().unwrap().lands.unwrap_or("dashboard.jsp");
                 {
                     let mut s = state.lock().unwrap();
                     s.session = Some(session.clone());
@@ -243,7 +305,7 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                     &mut stream,
                     "302 Found",
                     &[
-                        ("Location", "/portal1/jsp/jspnew/home.jsp".to_string()),
+                        ("Location", format!("/portal1/jsp/jspnew/{lands}")),
                         ("Set-Cookie", format!("JSESSIONID={session}; Path=/portal1; HttpOnly")),
                     ],
                     "",
@@ -254,7 +316,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                     "302 Found",
                     &[(
                         "Location",
-                        "/portal1/jsp/jspnew/template.jsp?templateUrl=loginfailed".to_string(),
+                        format!(
+                            "/portal1/jsp/jspnew/template.jsp?templateUrl={}",
+                            if locked { "locked" } else { "loginfailed" }
+                        ),
                     )],
                     "",
                 );
@@ -281,8 +346,14 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                 "/portal1/jsp/jspnew/requestPHR.jsp" if req.body == "q=PHR&fromDate=undefined&toDate=undefined" => {
                     s.requested = true;
                     let answer = if s.no_record { "corrupt" } else { "7" };
+                    let mut headers = vec![html];
+                    if std::mem::take(&mut s.rotate_session) {
+                        let id = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
+                        headers.push(("Set-Cookie", format!("JSESSIONID={id}; Path=/portal1; HttpOnly")));
+                        s.session = Some(id);
+                    }
                     drop(s);
-                    respond(&mut stream, "200 OK", &[html], answer);
+                    respond(&mut stream, "200 OK", &headers, answer);
                 }
                 "/portal1/jsp/jspnew/renderPHR.jsp" if s.end_on_render => {
                     s.end_on_render = false;
@@ -354,6 +425,18 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             } else {
                 respond(&mut stream, "500 Internal Server Error", &[], "");
             }
+        }
+        ("GET", "/portal1/jsp/jspnew/dashboard.jsp") if state.lock().unwrap().dashboard_status.is_some() => {
+            let status = state.lock().unwrap().dashboard_status.unwrap();
+            respond(&mut stream, status, &[html], "");
+        }
+        ("GET", "/portal1/jsp/jspnew/template.jsp") => {
+            respond(
+                &mut stream,
+                "200 OK",
+                &[html],
+                "<html><body>Enter the code</body></html>",
+            );
         }
         ("GET", path) if path.starts_with("/portal1/jsp/jspnew/") => {
             let session = state.lock().unwrap().session.clone();

@@ -1,0 +1,18 @@
+{
+  "config": {
+    "profiles": {
+      "adult1": {},
+      "adult2": {}
+    },
+    "orgs": {
+      "clinic": {
+        "portal": "https://example.ecwcloud.com/portal1"
+      }
+    }
+  },
+  "vault": {
+    "85fd4ccab2e5507dd18ed0b0a942f70a702bab508e53cd5c10e592839d5620c2.pkv": "UEtWMWDNOoINETti7e1Pso89U55C7JYMvYupY5mNtaPsPTs+8YcdR0cAcDjZB0oqdd6dH6MI0DZ+O5kSuE9mHeidRlF5lLXr2iDW3JatCgM97u84YSzuy5FHoG8v6ch58YaHpDtUZTi3zoXJlr3fN0CrlMLPdwTVvZ2BBTUasGQ4HBPvyUuRNiXtDFy2AyPrNQn81eBQk+Yso9InNWsvDO/lnyXt2XrRoXVbvyPmYY6ZBifRWYht+TiQmbkbYgzX/HOevlqBj022AOs/M8lFXYAWm7HprhWncIq4tpEyh0sFP/DTCg5vkaweuN4VcuxsIdp9WewJO/nOig0wIKXMf0wtv5le5LRiXmBaUuMWQv2czQ8OVHMNn1968mdx4xFMq5o=",
+    "e8b1839c907e1c3a3d36cbca919431a6e3217e9ea99412239a5170c978048f58.pkv": "UEtWMV5Rs95p/UsKtWAVUq4NeIEOqculdaFpo9+3MlJ+jEByV2okdg3jiabIeIGlMtrIFjeuAcwqwLi2WbWe/XiP3SZjR7lt5VDNh0zO+KtDvCf0AL1CcoUEKDEtr1daE7EZvWTEb7BZrrF06zNI9/V+dzuZ268aC8RP2B+Gk5e3STgJuKwnqyZZcc3+DOZZAI1KdGsz2fFdcLYsZ6p5Z6lpOyTnNORsK1PD8vcR6fQ3Evrv8dCMqs48xwGBVb28MeFRcTY4jEdH/GDen3i6A8Vp46RI0TbA8cCSutykftqk20++eDVod0KUB/Uf/pe3DZIf35ybRO0ibyXoFXdQ7eBx1qoawmUMabrOz1Ux5E2UD6RmbLu4AqkDeHwLAP8TCPM="
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}"
+}

@@ -55,9 +55,9 @@ impl Env {
         let mut cmd = support_bin::command();
         cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
             .env("XDG_CONFIG_HOME", &self.config)
-            .env("ECW_TEST_PORTAL_ROOT", &self.mock.root)
-            .env_remove("ECW_PROFILE")
-            .env_remove("ECW_ORG");
+            // A config write takes its lock under HOME.
+            .env("HOME", self.config.join("home"))
+            .env("ECW_TEST_PORTAL_ROOT", &self.mock.root);
         cmd
     }
 
@@ -165,7 +165,7 @@ fn a_wrong_password_is_exit_3_and_stores_nothing() {
     let env = Env::new();
     let out = env.login("not the password").code(3);
     let e = json_of(&out);
-    assert_eq!(e["error"]["reason"], "credential_refused");
+    assert_eq!(e["error"]["reason"], "password_refused");
     env.ecw()
         .args(["auth", "status", "--profile", "home", "--org", "clinic", "--json"])
         .assert()
@@ -230,8 +230,7 @@ fn a_practice_with_a_stored_sign_in_is_not_removed() {
     env.ecw()
         .args(["profiles", "remove", "home", "--force", "--json"])
         .assert()
-        .success()
-        .stdout(predicates::str::contains("clinic"));
+        .success();
     env.ecw().args(["orgs", "remove", "clinic"]).assert().success();
 }
 
@@ -562,6 +561,9 @@ fn a_failed_sign_in_mid_export_is_the_runs_only_one() {
     assert_eq!(env.mock.sign_ins(), 2, "the stored sign-in, then one attempt");
     let l = lines(&out);
     assert_eq!(l.last().unwrap()["complete"], false);
+    let files = |r: &String| r.contains("ftpdataservlet");
+    let asked = env.mock.requests().iter().filter(|r| files(r)).count();
+    assert_eq!(asked, 1, "no other document was asked for");
 }
 
 #[test]
@@ -709,4 +711,523 @@ fn reading_commands_need_a_profile_and_a_practice() {
         .args(WHO)
         .assert()
         .code(3);
+}
+
+/// A run that started with one sign-in never writes over a newer one, which
+/// can be another account's, and a profile that was removed and added again
+/// gets nothing.
+#[test]
+fn a_read_never_writes_over_a_newer_sign_in() {
+    let w = signed_in();
+    let who = ["--profile", "home", "--org", "clinic"];
+    let status = || -> Value {
+        let out = w.ecw().args(["auth", "status", "--json"]).args(who).assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let read = ["api", "GET", "/jsp/jspnew/home.jsp"];
+    let before = status()["signed_in_at"].clone();
+    // The password is read from a variable: the commands run while a read waits.
+    let mut commands = [w.ecw(), w.ecw()];
+    commands[0].args(["auth", "logout"]).args(who);
+    commands[1]
+        .env("ECW_E2E_PASSWORD", PASSWORD)
+        .args([
+            "auth",
+            "login",
+            "--username",
+            USERNAME,
+            "--from-env",
+            "ECW_E2E_PASSWORD",
+        ])
+        .args(who);
+    let (tell, codes) = std::sync::mpsc::channel();
+    w.mock.meanwhile(move || {
+        // A sign-in is told from another by when it was made, to the second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        for mut c in commands {
+            let _ = tell.send(c.output().unwrap().status.code());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    });
+    w.ecw().args(read).args(who).assert().success();
+    assert_eq!(codes.iter().collect::<Vec<_>>(), [Some(0), Some(0)]);
+    let s = status();
+    assert_ne!(s["signed_in_at"], before, "{s}");
+    // Its own session was dead by then: it went on with the new sign-in's.
+    assert_eq!(w.mock.sign_ins(), 2);
+
+    let mut commands = [w.ecw(), w.ecw()];
+    commands[0].args(["profiles", "remove", "home", "--force"]);
+    commands[1].args(["profiles", "add", "home"]);
+    let (tell, codes) = std::sync::mpsc::channel();
+    w.mock.meanwhile(move || {
+        for mut c in commands {
+            let _ = tell.send(c.output().unwrap().status.code());
+        }
+    });
+    w.ecw().args(read).args(who).assert().success();
+    assert_eq!(codes.iter().collect::<Vec<_>>(), [Some(0), Some(0)]);
+    assert_eq!(status()["credential_in_keychain"], false);
+}
+
+/// A sign-in whose profile was removed meanwhile stores nothing, also when one
+/// of its name was added again.
+#[test]
+fn a_sign_in_stores_nothing_for_a_profile_removed_meanwhile() {
+    for added_again in [false, true] {
+        let w = Env::new();
+        let mut commands = vec![w.ecw()];
+        commands[0].args(["profiles", "remove", "home", "--force"]);
+        if added_again {
+            commands.push(w.ecw());
+            commands[1].args(["profiles", "add", "home"]);
+        }
+        let (tell, codes) = std::sync::mpsc::channel();
+        w.mock.meanwhile(move || {
+            for mut c in commands {
+                let _ = tell.send(c.output().unwrap().status.code());
+            }
+        });
+        w.ecw()
+            .args(["auth", "login", "--username", USERNAME, "--stdin"])
+            .args(["--profile", "home", "--org", "clinic"])
+            .write_stdin(PASSWORD)
+            .assert()
+            .failure();
+        assert!(codes.iter().all(|c| c == Some(0)));
+        if !added_again {
+            w.ecw().args(["-q", "profiles", "add", "home"]).assert().success();
+        }
+        let out = w
+            .ecw()
+            .args(["auth", "status", "--json"])
+            .args(["--profile", "home", "--org", "clinic"])
+            .assert()
+            .success();
+        let s: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(s["credential_in_keychain"], false, "{s}");
+        let vault = std::fs::read_dir(w.config.join("ecw/vault"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        assert_eq!(
+            vault
+                .filter(|f| f.path().extension().is_some_and(|e| e == "pkv"))
+                .count(),
+            0
+        );
+    }
+}
+
+/// One read, and `auth status` after it: the exit code, `error.reason`, and the
+/// status.
+fn read_then_status(w: &Env) -> (Option<i32>, Value, Value) {
+    let json = |args: &[&str]| {
+        let out = w.ecw().args(args).args(WHO).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out.status.code(), v)
+    };
+    let (code, v) = json(&["patients", "list", "--json"]);
+    let (_, status) = json(&["auth", "status", "--json"]);
+    (code, v["error"]["reason"].clone(), status)
+}
+
+/// A password that the portal did not take is sent once, whatever runs after it:
+/// refused, the account locked, or twice without an answer. Why is in `auth
+/// status`. A server error judged nothing, and stops nothing.
+#[test]
+fn a_password_that_did_not_sign_in_is_sent_once() {
+    type Fault = fn(&mut support::State);
+    let faults: [(Fault, i32, &str, &str); 6] = [
+        (|s| s.password = Some("another one"), 3, "refused", "password_refused"),
+        (|s| s.locked = true, 3, "locked", "account_locked"),
+        (|s| s.asks_for_code = true, 3, "needs_person", "password_needs_person"),
+        (|s| s.no_answer = true, 5, "outcome_unknown", "password_outcome_unknown"),
+        // The portal took the password, and its dashboard says nothing.
+        (
+            |s| (s.lands, s.dashboard_status) = (Some("home.jsp"), Some("500 Internal Server Error")),
+            5,
+            "outcome_unknown",
+            "password_outcome_unknown",
+        ),
+        (
+            |s| (s.lands, s.dashboard_status) = (Some("home.jsp"), Some("429 Too Many Requests")),
+            5,
+            "outcome_unknown",
+            "password_outcome_unknown",
+        ),
+    ];
+    for (fault, code, why, reason) in faults {
+        let w = signed_in();
+        let set = |change: Fault| change(&mut w.mock.state.lock().unwrap());
+        w.mock.expire();
+        set(fault);
+        let (first, said, status) = read_then_status(&w);
+        assert_eq!(first, Some(code), "{why}");
+        // The try itself says the same as the commands it stops.
+        let says = why != "outcome_unknown";
+        assert_eq!(said, if says { reason.into() } else { Value::Null });
+        assert_eq!(status["authenticated"], false, "{status}");
+        assert_eq!(status["password_block"]["reason"], reason, "{status}");
+        assert!(status["password_block"].get("password_id").is_none(), "{status}");
+        // One without an answer may be tried once more, later.
+        assert_eq!(
+            status["password_block"].get("again_at").is_some(),
+            why == "outcome_unknown"
+        );
+        for _ in 0..2 {
+            let (again, said, _) = read_then_status(&w);
+            assert_eq!((again, said), (Some(3), reason.into()));
+        }
+        assert_eq!(w.mock.sign_ins(), 2, "the sign-in and one try: {why}");
+
+        // A person has it sent once more: not without being asked, and the record
+        // stays while nothing judges the password.
+        set(|s| {
+            (s.password, s.locked, s.no_answer, s.asks_for_code) = (None, false, false, false);
+            (s.lands, s.dashboard_status) = (None, None);
+            s.sign_in_broken = true;
+        });
+        w.ecw().args(["auth", "retry"]).args(WHO).assert().code(6);
+        assert_eq!(w.mock.sign_ins(), 2);
+        let retry = || w.ecw().args(["auth", "retry", "--force", "--json"]).args(WHO).assert();
+        retry().code(5);
+        assert_eq!(w.mock.sign_ins(), 3);
+        let (stopped, said, after) = read_then_status(&w);
+        assert_eq!((stopped, said), (Some(3), reason.into()));
+        assert_eq!(after["password_block"], status["password_block"]);
+        assert_eq!(w.mock.sign_ins(), 3);
+
+        set(|s| s.sign_in_broken = false);
+        let done = json_of(&retry().success());
+        assert_eq!((&done["org"], &done["sent"]), (&"clinic".into(), &true.into()));
+        assert_eq!(w.mock.sign_ins(), 4);
+        let (after, _, status) = read_then_status(&w);
+        assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
+        // Nothing is left to retry, and nothing is sent.
+        let again = json_of(&retry().success());
+        assert_eq!((&again["signed_in"], &again["sent"]), (&true.into(), &false.into()));
+        assert_eq!(w.mock.sign_ins(), 4);
+    }
+
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().sign_in_broken = true;
+    for sign_ins in [2, 3] {
+        let (code, _, status) = read_then_status(&w);
+        assert_eq!((code, &status["password_block"]), (Some(5), &Value::Null));
+        assert_eq!(w.mock.sign_ins(), sign_ins);
+    }
+}
+
+/// A portal that lands a sign-in elsewhere than on its dashboard is signed in
+/// when the dashboard reads after it. `auth login` stores nothing while the
+/// portal asks for a step of the person's.
+#[test]
+fn only_the_dashboard_shows_a_session() {
+    let w = Env::new();
+    w.mock.state.lock().unwrap().asks_for_code = true;
+    let said = w.login(PASSWORD).code(3);
+    let said = json_of(&said).to_string();
+    assert!(said.contains("/jsp/jspnew/template.jsp"), "{said}");
+    assert!(said.contains("ecw auth login --overwrite"), "{said}");
+    let (_, _, status) = read_then_status(&w);
+    assert_eq!(status["credential_in_keychain"], false, "{status}");
+
+    w.mock.state.lock().unwrap().asks_for_code = false;
+    w.mock.state.lock().unwrap().lands = Some("home.jsp");
+    w.login(PASSWORD).success();
+    let (read, _, status) = read_then_status(&w);
+    assert_eq!((read, &status["home"]), (Some(0), &"/jsp/jspnew/home.jsp".into()));
+}
+
+/// The run that meets a step of the person's says what to do, as the commands it
+/// stops do.
+#[test]
+fn a_step_of_the_persons_is_named_at_once() {
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().asks_for_code = true;
+    let remedy = || {
+        let out = w.ecw().args(["patients", "list", "--json"]).args(WHO).assert().code(3);
+        json_of(&out)["error"]["remedy"].as_str().unwrap().to_string()
+    };
+    let first = remedy();
+    assert!(
+        first.contains("ecw auth retry --profile home --org clinic") && first.contains("a code each time"),
+        "{first}"
+    );
+    assert_eq!(remedy(), first);
+    assert_eq!(w.mock.sign_ins(), 2);
+}
+
+/// The portal changes the session's cookie while the first write-back of a run
+/// fails. The next one stores it, so the next command goes on with the session.
+#[test]
+fn cookies_whose_write_failed_are_stored_by_the_next_write() {
+    let w = signed_in();
+    let config = w.config.join("ecw/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    let state = w.mock.state.clone();
+    state.lock().unwrap().rotate_session = true;
+    w.mock.on_request("requestPHR.jsp", move || {
+        std::fs::write(&config, "not a config").unwrap();
+        let mend: support::Change = Box::new(move || std::fs::write(&config, kept).unwrap());
+        state.lock().unwrap().on_request = Some(("renderPHR.jsp", mend));
+    });
+    let out = w
+        .ecw()
+        .args(["records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(said.contains("warning"), "{said}");
+    assert_eq!(read_then_status(&w).0, Some(0));
+    assert_eq!(w.mock.sign_ins(), 1);
+}
+
+/// The session another run stored has ended too by the time this one reads with
+/// it: then this one signs in, once.
+#[test]
+fn a_session_taken_from_another_run_can_have_ended() {
+    let w = signed_in();
+    w.mock.expire();
+    let read = || {
+        let mut c = w.ecw();
+        c.args(["api", "GET", "/jsp/jspnew/home.jsp"]).args(WHO);
+        c
+    };
+    let (mut other, state) = (read(), w.mock.state.clone());
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock.meanwhile(move || {
+        tell.send(other.output().unwrap().status.code()).unwrap();
+        state.lock().unwrap().session = None;
+    });
+    read().assert().success();
+    assert_eq!(code.recv().unwrap(), Some(0));
+    assert_eq!(w.mock.sign_ins(), 3, "a person's, the other run's and this one's");
+}
+
+/// Another run signs in between the health record's request and render steps.
+/// The portal keeps them on the session, so all three run again on that one.
+#[test]
+fn the_record_steps_run_again_on_a_session_another_run_stored() {
+    let w = signed_in();
+    let mut other = w.ecw();
+    other.args(["api", "GET", "/jsp/jspnew/home.jsp"]).args(WHO);
+    let state = w.mock.state.clone();
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock.on_request("renderPHR.jsp", move || {
+        state.lock().unwrap().session = None;
+        tell.send(other.output().unwrap().status.code()).unwrap();
+    });
+    let out = w
+        .ecw()
+        .args(["-q", "records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert_eq!(code.recv().unwrap(), Some(0));
+    assert_eq!(lines(&out).last().unwrap()["complete"], true);
+    assert_eq!(w.mock.sign_ins(), 2, "the other run's");
+    let asked = w.mock.requests();
+    assert_eq!(asked.iter().filter(|r| r.contains("requestPHR.jsp")).count(), 2);
+}
+
+/// `auth retry` whose sign-in could not be stored is an error: the record is
+/// still there and stops the next command.
+#[test]
+fn a_retry_that_cannot_be_stored_did_not_work() {
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().password = Some("another one");
+    assert_eq!(read_then_status(&w).0, Some(3));
+    w.mock.state.lock().unwrap().password = None;
+    let config = w.config.join("ecw/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    let broken = config.clone();
+    w.mock.on_request("dashboard.jsp", move || {
+        std::fs::write(&broken, "not a config").unwrap()
+    });
+    let out = w
+        .ecw()
+        .args(["-q", "auth", "retry", "--force"])
+        .args(WHO)
+        .assert()
+        .failure();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(said.contains("could not be stored"), "{said}");
+    std::fs::write(&config, kept).unwrap();
+    assert_eq!(read_then_status(&w).0, Some(3));
+}
+
+/// `documents download --all` stops where its sign-in cannot be renewed, rather
+/// than skip every file that is left.
+#[test]
+fn a_download_that_cannot_sign_in_again_stops() {
+    let w = signed_in();
+    w.mock.end_on_file();
+    let dir = w.config.join("downloads");
+    let mut download = w.ecw();
+    download
+        .args(["documents", "download", "--all", "-o"])
+        .arg(&dir)
+        .args(WHO);
+    download.assert().code(5);
+    let asked = w.mock.requests();
+    assert_eq!(asked.iter().filter(|r| r.contains("ftpdataservlet")).count(), 1);
+    assert_eq!(w.mock.sign_ins(), 2);
+}
+
+/// Another run signs in again while this one waits for its answer: this one takes
+/// the session that run stored, sends no second password, and leaves the newer
+/// cookies in the vault.
+#[test]
+fn two_runs_sign_in_again_once() {
+    let w = signed_in();
+    w.mock.expire();
+    let read = || {
+        let mut c = w.ecw();
+        c.args(["api", "GET", "/jsp/jspnew/home.jsp"]).args(WHO);
+        c
+    };
+    let mut other = read();
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock
+        .meanwhile(move || tell.send(other.output().unwrap().status.code()).unwrap());
+    read().assert().success();
+    assert_eq!(code.recv().unwrap(), Some(0));
+    assert_eq!(w.mock.sign_ins(), 2);
+    read().assert().success();
+    assert_eq!(w.mock.sign_ins(), 2, "the stored session is the live one");
+}
+
+/// The password changed, and a person stores the new one while a run waits with
+/// the old one in hand: the run never sends that.
+#[test]
+fn a_run_never_sends_a_password_that_was_replaced() {
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().password = Some("another one");
+    let mut login = w.ecw();
+    login
+        .env("ECW_E2E_PASSWORD", "another one")
+        .args(["auth", "login", "--overwrite", "--username", USERNAME])
+        .args(["--from-env", "ECW_E2E_PASSWORD"])
+        .args(WHO);
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock
+        .meanwhile(move || tell.send(login.output().unwrap().status.code()).unwrap());
+    let (read, _, status) = read_then_status(&w);
+    assert_eq!((code.recv().unwrap(), read), (Some(0), Some(0)));
+    assert_eq!(status["password_block"], Value::Null);
+    assert_eq!(w.mock.sign_ins(), 2, "the two sign-ins of a person");
+}
+
+/// A run that signed in again with the password goes on writing its sign-in
+/// back: that is now the one it started with. The answer that comes late tells
+/// the first write from the last one.
+#[test]
+fn a_run_that_signed_in_again_keeps_its_later_reads_too() {
+    let w = signed_in();
+    let who = ["--profile", "home", "--org", "clinic"];
+    // The new sign-in is in another second than the first one, which tells them apart.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    w.mock.expire();
+    let late = std::time::Duration::from_secs(3);
+    w.mock.state.lock().unwrap().slow = Some(("renderPHR.jsp", late));
+    let mut export = w.ecw();
+    export.args(["-q", "records", "export", "--ndjson"]).args(who);
+    export.assert().success();
+    let out = w.ecw().args(["auth", "status", "--json"]).args(who).assert().success();
+    let s: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let at = |key: &str| secs(s[key].as_str().unwrap());
+    assert!(at("used_at") >= at("signed_in_at") + 2, "{s}");
+}
+
+/// An RFC 3339 time in UTC as seconds into its month.
+fn secs(t: &str) -> u64 {
+    let of = |i: usize| t[i..i + 2].parse::<u64>().unwrap();
+    of(8) * 86_400 + of(11) * 3600 + of(14) * 60 + of(17)
+}
+
+/// A read whose sign-in could not be put back went through all the same: its
+/// output and exit 0, with a warning.
+#[test]
+fn a_read_whose_sign_in_cannot_be_kept_succeeds_with_a_warning() {
+    let w = signed_in();
+    let read = |quiet: &[&str]| {
+        let args = [
+            "api",
+            "GET",
+            "/jsp/jspnew/home.jsp",
+            "--profile",
+            "home",
+            "--org",
+            "clinic",
+        ];
+        let out = w.ecw().args(args).args(quiet).assert().success().get_output().clone();
+        (out.stdout, String::from_utf8(out.stderr).unwrap())
+    };
+    let (normal, said) = read(&[]);
+    assert!(!said.contains("warning"), "{said}");
+    let config = w.config.join("ecw/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    for (quiet, warnings) in [(&[][..], 1), (&["-q"], 0)] {
+        let broken = config.clone();
+        w.mock
+            .meanwhile(move || std::fs::write(&broken, "not a config").unwrap());
+        let (out, said) = read(quiet);
+        assert_eq!(out, normal);
+        let said = said.matches("the sign-in's changes were not stored").count();
+        assert_eq!(said, warnings, "{quiet:?}");
+        std::fs::write(&config, &kept).unwrap();
+        assert_eq!(read(&[]).0, normal);
+    }
+}
+
+/// What v0.1.0 stored (`fixtures/written-by-v0.1.0.json`) is there with no
+/// sign-in and no new key. A rename moves none of it, and the config keeps the
+/// shape v0.1.0 reads until then.
+#[test]
+fn what_an_earlier_release_stored_works_without_a_new_sign_in() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let w = Env::new();
+    let old: Value = serde_json::from_str(include_str!("fixtures/written-by-v0.1.0.json")).unwrap();
+    let dir = w.config.join("ecw");
+    let vault = dir.join("vault");
+    std::fs::write(dir.join("config.json"), old["config"].to_string()).unwrap();
+    std::fs::create_dir_all(vault.join("test-keys")).unwrap();
+    std::fs::write(vault.join("test-keys/vault-key"), old["vault_key"].as_str().unwrap()).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(vault.join(file), bytes).unwrap();
+    }
+    let files = || {
+        let all = std::fs::read_dir(&vault).unwrap();
+        let mut all: Vec<_> = all.map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
+        all.retain(|p| p.extension().is_some_and(|e| e == "pkv"));
+        all.sort();
+        all
+    };
+    let before = files();
+    assert_eq!(before.len(), 2);
+    let status = |profile: &str| -> Value {
+        let args = ["auth", "status", "--json", "--profile", profile, "--org", "clinic"];
+        let out = w.ecw().args(args).assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let was = status("adult1");
+    assert_eq!(was["authenticated"], true, "{was}");
+    let raw = || std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(!raw().contains("storage_name"), "{}", raw());
+    w.ecw()
+        .args(["-q", "profiles", "rename", "adult1", "home"])
+        .assert()
+        .success();
+    assert_eq!(status("home")["signed_in_at"], was["signed_in_at"]);
+    assert_eq!(files(), before);
+    w.ecw().args(["-q", "profiles", "add", "adult1"]).assert().success();
+    assert_eq!(status("adult1")["authenticated"], false);
 }

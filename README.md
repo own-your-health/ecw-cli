@@ -107,7 +107,7 @@ never picked for you.
 
 | Command | What it does |
 |---|---|
-| `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its stored sign-ins |
+| `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its sign-ins at the practices in this config |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
 | `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |

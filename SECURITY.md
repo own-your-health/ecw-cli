@@ -30,8 +30,10 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - Every write and removal of a sign-in holds one lock,
   `~/.config/ecw/token-refresh.lock`. A command stores a renewed sign-in only
   over the one it started with.
-- `auth logout` and `profiles remove` remove what they name and need no vault
-  key. With the keychain out of reach both stop with nothing removed. `auth
+- `auth logout` removes the sign-in it names, and `profiles remove` the
+  profile's sign-ins at the practices in this config. Neither needs the vault
+  key. A sign-in at a practice only another config has stays until `profiles
+  leftovers --remove`. With the keychain out of reach both stop with nothing removed. `auth
   reset` removes every sign-in and the vault key, for every `--config`, since
   all of them share the vault. `profiles leftovers` lists what is kept under a
   storage name that no profile in the config has, and `--remove` deletes it

@@ -535,7 +535,11 @@ impl Client {
                         CliError::Auth(format!(
                             "the portal took the password and asks for another step before it signs in (its page {at})"
                         ))
-                        .because(Why::NeedsPerson.reason()),
+                        .because(Why::NeedsPerson.reason())
+                        .with_remedy(
+                            "sign in on the portal's own page and do the step it asks for, then sign in here again: \
+                             `ecw auth login --overwrite` with the profile and practice",
+                        ),
                     ));
                 }
                 Ok(at)

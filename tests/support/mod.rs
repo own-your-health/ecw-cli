@@ -51,6 +51,10 @@ pub struct State {
     pub sign_in_broken: bool,
     /// A good sign-in lands on this page and not on the dashboard.
     pub lands: Option<&'static str>,
+    /// The status the dashboard answers with, when it is not its page.
+    pub dashboard_status: Option<&'static str>,
+    /// The next `requestPHR.jsp` gives the session another id.
+    pub rotate_session: bool,
     /// The portal takes the password and asks for a code: no session yet.
     pub asks_for_code: bool,
     /// The account's password now, when it is not [`PASSWORD`].
@@ -342,8 +346,14 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                 "/portal1/jsp/jspnew/requestPHR.jsp" if req.body == "q=PHR&fromDate=undefined&toDate=undefined" => {
                     s.requested = true;
                     let answer = if s.no_record { "corrupt" } else { "7" };
+                    let mut headers = vec![html];
+                    if std::mem::take(&mut s.rotate_session) {
+                        let id = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
+                        headers.push(("Set-Cookie", format!("JSESSIONID={id}; Path=/portal1; HttpOnly")));
+                        s.session = Some(id);
+                    }
                     drop(s);
-                    respond(&mut stream, "200 OK", &[html], answer);
+                    respond(&mut stream, "200 OK", &headers, answer);
                 }
                 "/portal1/jsp/jspnew/renderPHR.jsp" if s.end_on_render => {
                     s.end_on_render = false;
@@ -415,6 +425,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             } else {
                 respond(&mut stream, "500 Internal Server Error", &[], "");
             }
+        }
+        ("GET", "/portal1/jsp/jspnew/dashboard.jsp") if state.lock().unwrap().dashboard_status.is_some() => {
+            let status = state.lock().unwrap().dashboard_status.unwrap();
+            respond(&mut stream, status, &[html], "");
         }
         ("GET", "/portal1/jsp/jspnew/template.jsp") => {
             respond(

@@ -674,7 +674,7 @@ impl Reader {
                     // Nothing was sent: the error says itself what to do.
                     _ if !sent.get() => e,
                     // The first run it happened to says what to do too.
-                    Some(b) if e.reason() != Some(b.why.reason()) || b.why == Why::Refused => {
+                    Some(b) if e.reason() != Some(b.why.reason()) || b.why != Why::Locked => {
                         e.with_remedy(way_on(profile, org, b))
                     }
                     None if e.is_auth() && e.remedy().is_none() => e.with_remedy(sign_in_again(profile, org)),

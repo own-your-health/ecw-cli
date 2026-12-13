@@ -838,11 +838,24 @@ fn read_then_status(w: &Env) -> (Option<i32>, Value, Value) {
 #[test]
 fn a_password_that_did_not_sign_in_is_sent_once() {
     type Fault = fn(&mut support::State);
-    let faults: [(Fault, i32, &str, &str); 4] = [
+    let faults: [(Fault, i32, &str, &str); 6] = [
         (|s| s.password = Some("another one"), 3, "refused", "password_refused"),
         (|s| s.locked = true, 3, "locked", "account_locked"),
         (|s| s.asks_for_code = true, 3, "needs_person", "password_needs_person"),
         (|s| s.no_answer = true, 5, "outcome_unknown", "password_outcome_unknown"),
+        // The portal took the password, and its dashboard says nothing.
+        (
+            |s| (s.lands, s.dashboard_status) = (Some("home.jsp"), Some("500 Internal Server Error")),
+            5,
+            "outcome_unknown",
+            "password_outcome_unknown",
+        ),
+        (
+            |s| (s.lands, s.dashboard_status) = (Some("home.jsp"), Some("429 Too Many Requests")),
+            5,
+            "outcome_unknown",
+            "password_outcome_unknown",
+        ),
     ];
     for (fault, code, why, reason) in faults {
         let w = signed_in();
@@ -872,6 +885,7 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         // stays while nothing judges the password.
         set(|s| {
             (s.password, s.locked, s.no_answer, s.asks_for_code) = (None, false, false, false);
+            (s.lands, s.dashboard_status) = (None, None);
             s.sign_in_broken = true;
         });
         w.ecw().args(["auth", "retry"]).args(WHO).assert().code(6);
@@ -912,6 +926,7 @@ fn only_the_dashboard_shows_a_session() {
     let said = w.login(PASSWORD).code(3);
     let said = json_of(&said).to_string();
     assert!(said.contains("/jsp/jspnew/template.jsp"), "{said}");
+    assert!(said.contains("ecw auth login --overwrite"), "{said}");
     let (_, _, status) = read_then_status(&w);
     assert_eq!(status["credential_in_keychain"], false, "{status}");
 
@@ -920,6 +935,49 @@ fn only_the_dashboard_shows_a_session() {
     w.login(PASSWORD).success();
     let (read, _, status) = read_then_status(&w);
     assert_eq!((read, &status["home"]), (Some(0), &"/jsp/jspnew/home.jsp".into()));
+}
+
+/// The run that meets a step of the person's says what to do, as the commands it
+/// stops do.
+#[test]
+fn a_step_of_the_persons_is_named_at_once() {
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().asks_for_code = true;
+    let remedy = || {
+        let out = w.ecw().args(["patients", "list", "--json"]).args(WHO).assert().code(3);
+        json_of(&out)["error"]["remedy"].as_str().unwrap().to_string()
+    };
+    let first = remedy();
+    assert!(first.contains("ecw auth retry --profile home --org clinic"), "{first}");
+    assert_eq!(remedy(), first);
+    assert_eq!(w.mock.sign_ins(), 2);
+}
+
+/// The portal changes the session's cookie while the first write-back of a run
+/// fails. The next one stores it, so the next command goes on with the session.
+#[test]
+fn cookies_whose_write_failed_are_stored_by_the_next_write() {
+    let w = signed_in();
+    let config = w.config.join("ecw/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    let state = w.mock.state.clone();
+    state.lock().unwrap().rotate_session = true;
+    w.mock.on_request("requestPHR.jsp", move || {
+        std::fs::write(&config, "not a config").unwrap();
+        let mend: support::Change = Box::new(move || std::fs::write(&config, kept).unwrap());
+        state.lock().unwrap().on_request = Some(("renderPHR.jsp", mend));
+    });
+    let out = w
+        .ecw()
+        .args(["records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(said.contains("warning"), "{said}");
+    assert_eq!(read_then_status(&w).0, Some(0));
+    assert_eq!(w.mock.sign_ins(), 1);
 }
 
 /// The session another run stored has ended too by the time this one reads with

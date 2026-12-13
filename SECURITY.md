@@ -34,9 +34,10 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   under it, and one for another account is refused with nothing sent.
 - The stored password is not sent again by itself once the portal refuses it,
   says that the account is locked or asks for another step, and after a try with no readable answer only
-  once more, 15 minutes later. Other failures (a 429, a 5xx, no connection, or one
-  before the password goes out) do not judge the password, and a later command
-  sends it again.
+  once more, 15 minutes later. A failure before the password
+  goes out, or a 429 or 5xx in answer to it, does not judge the password, and a
+  later command sends it again. A failure on the pages read after the portal
+  takes it counts as no readable answer.
 - `auth logout` removes the sign-in it names, and `profiles remove` the
   profile's sign-ins at the practices in this config. Neither needs the vault
   key. A sign-in at a practice only another config has stays until `profiles

@@ -59,8 +59,8 @@ What an answer to step 4 says of a stored password:
 |---|---|
 | `loginfailed` | does not send it (`refused`) |
 | `locked` | does not send it (`locked`) |
-| a page that is not the dashboard, with a dashboard that does not answer after it | does not send it (`needs_person`): a code, new terms or a new password. No such step has been seen; the portal sends whoever has no session to the sign-in page |
-| none after the request went out or for the page it leads to, the sign-in page, or another answer with no redirect | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
+| a page that is not the dashboard, and the dashboard read after it shows no session | does not send it (`needs_person`): a code, new terms or a new password. No such step has been seen; the portal sends whoever has no session to the sign-in page |
+| none after the request went out or for the page it leads to, the sign-in page, another answer with no redirect, or a 429, a 5xx or no answer for the dashboard read | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
 | 429, a 5xx, no connection, a failure in steps 1 to 3 | sends it: the password was not judged |
 
 Within one command the first sign-in that fails is the last: every later request

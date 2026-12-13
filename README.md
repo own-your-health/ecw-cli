@@ -104,7 +104,8 @@ never picked for you.
   password by itself once the portal refuses it, says that the account is locked,
   asks for another step, or twice in a row gives no readable answer (the second time at least 15 minutes
   after the first). Commands are exit 3 then. A rate limit, a server error or no
-  connection does not count. `auth status` says what happened. `auth login --overwrite` stores the
+  connection before the portal takes the password does not count; one on the
+  pages read after it counts as no readable answer. `auth status` says what happened. `auth login --overwrite` stores the
   account's current password and goes on; `auth retry` sends the stored one once
   more.
 

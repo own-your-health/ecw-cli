@@ -58,10 +58,11 @@ command (`Reader`, `src/reauth.rs`), failed or not.
 That sign-in runs inside `LoginStore::renew`, which reads the stored one again
 under the lock. The stored password goes through `send_password` only
 (`src/password_guard.rs`, which knows no portal): it is on record before it is
-sent, and a try that did not sign in stops the next command. `Client::sign_in`
-says what an answer means, and takes only the dashboard for a session. A new
-answer of the portal is `Unsigned::untried` only when it shows that the password
-was not judged.
+sent, and a try that did not sign in stops the next command. After a first try
+with no readable answer a command sends it once more, 15 minutes later; a try
+that was not judged stops nothing. `Client::sign_in` says what an answer means,
+and takes only the dashboard for a session. A new answer of the portal is
+`Unsigned::untried` only when it shows that the password was not judged.
 
 ## Tests are offline, always
 

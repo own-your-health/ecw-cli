@@ -201,7 +201,16 @@ sign-ins and settings. Scripts change where they relied on one of these:
 - `ECW_ORG` is not read either. Pass `--org`.
 - `auth login` asks the keychain before it reads the password.
 - `error.reason` for a refused password is `password_refused` (it was
-  `credential_refused`): nothing is sent again until a person acts.
+  `credential_refused`), and for a locked account `account_locked` (it had none).
+  Both stay exit 3, from `auth login` too.
+- A sign-in that lands on a page other than the dashboard, with no dashboard
+  after it, is exit 3, `password_needs_person`. It was taken for a sign-in.
+- `records export` ends incomplete and `documents download --all` stops, both
+  with exit 5, when ecw cannot sign in again partway for another reason than a
+  refusal (a server error, no connection). They skipped what was left and were
+  exit 0.
+- `auth status --json`: `authenticated` and `renews_itself` are false while the
+  stored password is held back. They were true whenever a sign-in was stored.
 - A read whose renewed sign-in could not be stored succeeds with a warning. It
   failed.
 - A stored password that the portal refused, or that met a locked account, is not

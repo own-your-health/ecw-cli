@@ -173,9 +173,13 @@ fn way_on(profile: &ProfileName, org: &str, block: &PasswordBlock) -> String {
 fn blocked(profile: &ProfileName, org: &str, block: &PasswordBlock) -> CliError {
     CliError::Auth(format!(
         "the password stored for profile `{profile}` at `{org}` was sent on {}, and the portal {}; it is not sent \
-         again by itself, since failed sign-ins lock the account",
+         again {}, since failed sign-ins can lock the account",
         block.at,
-        block.why.said()
+        block.why.said(),
+        match &block.again_at {
+            Some(at) => format!("before {at}"),
+            None => "by itself".into(),
+        }
     ))
     .because(block.why.reason())
     .with_remedy(way_on(profile, org, block))
@@ -294,7 +298,7 @@ pub fn retry(
         block.why.said()
     );
     confirm::confirm(force, &question)?;
-    reader.sign_in_again(Sender::Person)?;
+    reader.sign_in_again(Sender::Person(&block))?;
     if common.json {
         output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "org": org_name }));
     } else if !common.quiet {
@@ -443,6 +447,9 @@ pub struct Reader {
     /// Whether this run has tried a sign-in already: a second ended session
     /// in one run is an error, not another sign-in.
     signed_in: bool,
+    /// Raised for each new session this run reads with: its own sign-in, or one
+    /// another run stored.
+    session: u32,
     renewal: RunRenewal,
 }
 
@@ -510,6 +517,7 @@ impl Reader {
             client,
             quiet,
             signed_in: false,
+            session: 0,
             renewal: RunRenewal::default(),
         })
     }
@@ -588,7 +596,7 @@ impl Reader {
         let (kept, now) = (self.kept.clone(), self.client.jar.header());
         let stored_now = Cell::new(false);
         let load = || configured(&self.config);
-        self.write_backs.run(|| {
+        let wrote = self.write_backs.run(|| {
             self.store
                 .put_back(load, &self.profile, &self.org, &self.seen, |stored| {
                     stored.used_at = Some(crate::time::now_rfc3339());
@@ -598,19 +606,21 @@ impl Reader {
                     }
                 })
         });
-        if stored_now.get() {
+        // A failed write left the cookies there: the next one tries again.
+        if wrote && stored_now.get() {
             self.kept = Some(now);
         }
     }
 
-    /// How many sign-ins this run has tried: 0 or 1.
-    pub fn sign_in_attempts(&self) -> u32 {
-        u32::from(self.signed_in)
+    /// Which session this run reads with. What the portal keeps on one (the
+    /// health record's steps) is not on the next.
+    pub fn session(&self) -> u32 {
+        self.session
     }
 
     /// [`sign_in_again_now`](Self::sign_in_again_now), whose failure is the run's
     /// one ([`RunRenewal`]).
-    fn sign_in_again(&mut self, sender: Sender) -> Result<(), CliError> {
+    fn sign_in_again(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
         let renewal = std::mem::take(&mut self.renewal);
         let done = renewal.renew(|| self.sign_in_again_now(sender));
         self.renewal = renewal;
@@ -620,13 +630,13 @@ impl Reader {
     /// A session again, under the lock ([`LoginStore::renew`]): the one another
     /// run stored meanwhile, or a new sign-in with the password as it is stored
     /// now, unless an earlier try of it stops this one.
-    fn sign_in_again_now(&mut self, sender: Sender) -> Result<(), CliError> {
+    fn sign_in_again_now(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
         if self.signed_in {
             return Err(CliError::Auth("the portal ended the session twice in one run".into()));
         }
         let (client, quiet, kept) = (&mut self.client, self.quiet, &self.kept);
         let (profile, org) = (self.profile.name(), self.org.as_str());
-        let asked = Cell::new(false);
+        let (asked, sent) = (Cell::new(false), Cell::new(false));
         let config = &self.config;
         let renewed = self.store.renew(
             || configured(config),
@@ -635,8 +645,8 @@ impl Reader {
             &self.login.username,
             |stored| match sender {
                 Sender::Run => cookies_of(stored) == *kept || stored.cookies.is_none(),
-                // Another one was stored meanwhile: there is nothing to retry.
-                Sender::Person => stored.guard.record().is_some(),
+                // `send_password` compares what is there with what was confirmed.
+                Sender::Person(_) => true,
             },
             |stored, save| {
                 // Marked before the attempt: a failed sign-in, of any kind, is the
@@ -650,6 +660,7 @@ impl Reader {
                     save,
                     |b| blocked(profile, org, b),
                     |l| {
+                        sent.set(true);
                         if !quiet {
                             eprintln!("the kept session has ended; signing in again");
                         }
@@ -660,6 +671,8 @@ impl Reader {
                     },
                 )
                 .map_err(|e| match stored.guard.record() {
+                    // Nothing was sent: the error says itself what to do.
+                    _ if !sent.get() => e,
                     // The first run it happened to says what to do too.
                     Some(b) if e.reason() != Some(b.why.reason()) || b.why == Why::Refused => {
                         e.with_remedy(way_on(profile, org, b))
@@ -675,12 +688,18 @@ impl Reader {
         );
         self.signed_in |= asked.get();
         let (login, unstored) = renewed?;
+        self.session += 1;
         self.kept = cookies_of(&login);
         self.client.jar = self.kept.as_deref().map(Jar::parse).unwrap_or_default();
         self.seen = login.seen();
         self.login = login;
-        if let Some(e) = unstored {
-            self.write_backs.run(|| Err(e));
+        match (sender, unstored) {
+            (Sender::Run, Some(e)) => drop(self.write_backs.run(|| Err(e))),
+            // The record is still there, and stops the next command.
+            (Sender::Person(_), Some(e)) => {
+                return Err(e.with_note("the password signed in, but that could not be stored, so commands still stop"))
+            }
+            (_, None) => {}
         }
         Ok(())
     }

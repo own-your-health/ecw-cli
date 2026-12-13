@@ -33,6 +33,10 @@ const MAX_HOPS: usize = 6;
 /// The sign-in page under the portal root.
 pub const LOGIN_PAGE: &str = "/jsp/100mp/login_otp.jsp";
 
+/// The page a sign-in lands on (docs/api.md, "Signing in", seen live). It is
+/// what shows a session: the portal sends whoever has none to the sign-in page.
+pub const DASHBOARD: &str = "/jsp/jspnew/dashboard.jsp";
+
 /// The portal's key exchange: its sign-in script posts
 /// `action=getAesKeyForLogin` here and encrypts the password with the key
 /// and IV it answers.
@@ -486,8 +490,10 @@ impl Client {
 
     /// Sign in with the account's user name and password, as the sign-in
     /// page does: the page (its cookies and form values), the key exchange,
-    /// the post, and the page its redirect leads to, which must not be the
-    /// sign-in form. The jar then holds the session. Returns that page's path
+    /// the post, and the page its redirect leads to. That is the dashboard, or the
+    /// dashboard is read after it: only that shows a session, and a portal that
+    /// asks for a code, new terms or a new password lands elsewhere. The jar then
+    /// holds the session. Returns that page's path
     /// under the portal's root, without its query. A failure says what it means
     /// for a stored password (docs/api.md, "Signing in").
     pub fn sign_in(&mut self, username: &Secret, password: &Secret) -> Result<String, Unsigned> {
@@ -505,14 +511,34 @@ impl Client {
             .map_err(|(sent, e)| if sent { unknown(e) } else { Unsigned::untried(e) })?;
         match sign_in_outcome(status, location.as_deref()) {
             SignInOutcome::Accepted(next) => {
-                // The password was right: a failure from here is the page's.
-                let landed = self.get(&next).map_err(Unsigned::untried)?;
-                if is_login_page(&landed.text()) || is_login_url(&landed.url) {
+                let landed = self.get(&next).map_err(unknown)?;
+                if Client::signed_out(&landed) {
                     return Err(unknown(CliError::Auth(
                         "the portal answered the sign-in with its sign-in page again".into(),
                     )));
                 }
-                Ok(self.path_of(&landed.url))
+                let at = self.path_of(&landed.url);
+                if at == DASHBOARD && landed.status == 200 {
+                    return Ok(at);
+                }
+                let dashboard = self.url(DASHBOARD).map_err(unknown)?;
+                let shown = self.get(&dashboard).map_err(unknown)?;
+                if shown.status == 429 || shown.status >= 500 {
+                    return Err(unknown(CliError::Upstream(format!(
+                        "the portal answered {} for the page that shows a session",
+                        shown.status
+                    ))));
+                }
+                if shown.status != 200 || Client::signed_out(&shown) || self.path_of(&shown.url) != DASHBOARD {
+                    return Err(Unsigned::because(
+                        Why::NeedsPerson,
+                        CliError::Auth(format!(
+                            "the portal took the password and asks for another step before it signs in (its page {at})"
+                        ))
+                        .because(Why::NeedsPerson.reason()),
+                    ));
+                }
+                Ok(at)
             }
             SignInOutcome::Refused => Err(Unsigned::because(
                 Why::Refused,
@@ -626,6 +652,22 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Being offline judges no password: a connection that did not open sent
+    /// nothing, and one that closed without an answer may have.
+    #[test]
+    fn a_request_is_sent_only_over_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = Client::new(&root, Jar::default()).unwrap();
+        let url = format!("{root}/");
+        let mut post = || client.try_send(reqwest::Method::POST, &url, &[], Some("{}".into()));
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(post().err().unwrap().0);
+        server.join().unwrap();
+        // The listener went with the thread.
+        assert!(!post().err().unwrap().0);
+    }
 
     #[test]
     fn the_password_is_encrypted_as_the_page_does() {

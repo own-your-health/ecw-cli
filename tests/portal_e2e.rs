@@ -838,9 +838,10 @@ fn read_then_status(w: &Env) -> (Option<i32>, Value, Value) {
 #[test]
 fn a_password_that_did_not_sign_in_is_sent_once() {
     type Fault = fn(&mut support::State);
-    let faults: [(Fault, i32, &str, &str); 3] = [
+    let faults: [(Fault, i32, &str, &str); 4] = [
         (|s| s.password = Some("another one"), 3, "refused", "password_refused"),
         (|s| s.locked = true, 3, "locked", "account_locked"),
+        (|s| s.asks_for_code = true, 3, "needs_person", "password_needs_person"),
         (|s| s.no_answer = true, 5, "outcome_unknown", "password_outcome_unknown"),
     ];
     for (fault, code, why, reason) in faults {
@@ -848,8 +849,11 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         let set = |change: Fault| change(&mut w.mock.state.lock().unwrap());
         w.mock.expire();
         set(fault);
-        let (first, _, status) = read_then_status(&w);
+        let (first, said, status) = read_then_status(&w);
         assert_eq!(first, Some(code), "{why}");
+        // The try itself says the same as the commands it stops.
+        let says = why != "outcome_unknown";
+        assert_eq!(said, if says { reason.into() } else { Value::Null });
         assert_eq!(status["authenticated"], false, "{status}");
         assert_eq!(status["password_block"]["reason"], reason, "{status}");
         assert!(status["password_block"].get("password_id").is_none(), "{status}");
@@ -866,7 +870,10 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
 
         // A person has it sent once more: not without being asked, and the record
         // stays while nothing judges the password.
-        set(|s| (s.password, s.locked, s.no_answer, s.sign_in_broken) = (None, false, false, true));
+        set(|s| {
+            (s.password, s.locked, s.no_answer, s.asks_for_code) = (None, false, false, false);
+            s.sign_in_broken = true;
+        });
         w.ecw().args(["auth", "retry"]).args(WHO).assert().code(6);
         assert_eq!(w.mock.sign_ins(), 2);
         let retry = || w.ecw().args(["auth", "retry", "--force", "--json"]).args(WHO).assert();
@@ -893,6 +900,119 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         assert_eq!((code, &status["password_block"]), (Some(5), &Value::Null));
         assert_eq!(w.mock.sign_ins(), sign_ins);
     }
+}
+
+/// A portal that lands a sign-in elsewhere than on its dashboard is signed in
+/// when the dashboard reads after it. `auth login` stores nothing while the
+/// portal asks for a step of the person's.
+#[test]
+fn only_the_dashboard_shows_a_session() {
+    let w = Env::new();
+    w.mock.state.lock().unwrap().asks_for_code = true;
+    let said = w.login(PASSWORD).code(3);
+    let said = json_of(&said).to_string();
+    assert!(said.contains("/jsp/jspnew/template.jsp"), "{said}");
+    let (_, _, status) = read_then_status(&w);
+    assert_eq!(status["credential_in_keychain"], false, "{status}");
+
+    w.mock.state.lock().unwrap().asks_for_code = false;
+    w.mock.state.lock().unwrap().lands = Some("home.jsp");
+    w.login(PASSWORD).success();
+    let (read, _, status) = read_then_status(&w);
+    assert_eq!((read, &status["home"]), (Some(0), &"/jsp/jspnew/home.jsp".into()));
+}
+
+/// The session another run stored has ended too by the time this one reads with
+/// it: then this one signs in, once.
+#[test]
+fn a_session_taken_from_another_run_can_have_ended() {
+    let w = signed_in();
+    w.mock.expire();
+    let read = || {
+        let mut c = w.ecw();
+        c.args(["api", "GET", "/jsp/jspnew/home.jsp"]).args(WHO);
+        c
+    };
+    let (mut other, state) = (read(), w.mock.state.clone());
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock.meanwhile(move || {
+        tell.send(other.output().unwrap().status.code()).unwrap();
+        state.lock().unwrap().session = None;
+    });
+    read().assert().success();
+    assert_eq!(code.recv().unwrap(), Some(0));
+    assert_eq!(w.mock.sign_ins(), 3, "a person's, the other run's and this one's");
+}
+
+/// Another run signs in between the health record's request and render steps.
+/// The portal keeps them on the session, so all three run again on that one.
+#[test]
+fn the_record_steps_run_again_on_a_session_another_run_stored() {
+    let w = signed_in();
+    let mut other = w.ecw();
+    other.args(["api", "GET", "/jsp/jspnew/home.jsp"]).args(WHO);
+    let state = w.mock.state.clone();
+    let (tell, code) = std::sync::mpsc::channel();
+    w.mock.on_request("renderPHR.jsp", move || {
+        state.lock().unwrap().session = None;
+        tell.send(other.output().unwrap().status.code()).unwrap();
+    });
+    let out = w
+        .ecw()
+        .args(["-q", "records", "export", "--ndjson"])
+        .args(WHO)
+        .assert()
+        .success();
+    assert_eq!(code.recv().unwrap(), Some(0));
+    assert_eq!(lines(&out).last().unwrap()["complete"], true);
+    assert_eq!(w.mock.sign_ins(), 2, "the other run's");
+    let asked = w.mock.requests();
+    assert_eq!(asked.iter().filter(|r| r.contains("requestPHR.jsp")).count(), 2);
+}
+
+/// `auth retry` whose sign-in could not be stored is an error: the record is
+/// still there and stops the next command.
+#[test]
+fn a_retry_that_cannot_be_stored_did_not_work() {
+    let w = signed_in();
+    w.mock.expire();
+    w.mock.state.lock().unwrap().password = Some("another one");
+    assert_eq!(read_then_status(&w).0, Some(3));
+    w.mock.state.lock().unwrap().password = None;
+    let config = w.config.join("ecw/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    let broken = config.clone();
+    w.mock.on_request("dashboard.jsp", move || {
+        std::fs::write(&broken, "not a config").unwrap()
+    });
+    let out = w
+        .ecw()
+        .args(["-q", "auth", "retry", "--force"])
+        .args(WHO)
+        .assert()
+        .failure();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(said.contains("could not be stored"), "{said}");
+    std::fs::write(&config, kept).unwrap();
+    assert_eq!(read_then_status(&w).0, Some(3));
+}
+
+/// `documents download --all` stops where its sign-in cannot be renewed, rather
+/// than skip every file that is left.
+#[test]
+fn a_download_that_cannot_sign_in_again_stops() {
+    let w = signed_in();
+    w.mock.end_on_file();
+    let dir = w.config.join("downloads");
+    let mut download = w.ecw();
+    download
+        .args(["documents", "download", "--all", "-o"])
+        .arg(&dir)
+        .args(WHO);
+    download.assert().code(5);
+    let asked = w.mock.requests();
+    assert_eq!(asked.iter().filter(|r| r.contains("ftpdataservlet")).count(), 1);
+    assert_eq!(w.mock.sign_ins(), 2);
 }
 
 /// Another run signs in again while this one waits for its answer: this one takes

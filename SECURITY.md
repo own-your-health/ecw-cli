@@ -32,8 +32,8 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - Every write and removal of a sign-in holds one lock,
   `~/.config/ecw/token-refresh.lock`. A sign-in again reads the stored one again
   under it, and one for another account is refused with nothing sent.
-- The stored password is not sent again by itself once the portal refuses it or
-  says that the account is locked, and after a try with no readable answer only
+- The stored password is not sent again by itself once the portal refuses it,
+  says that the account is locked or asks for another step, and after a try with no readable answer only
   once more, 15 minutes later. Other failures (a 429, a 5xx, no connection, or one
   before the password goes out) do not judge the password, and a later command
   sends it again.

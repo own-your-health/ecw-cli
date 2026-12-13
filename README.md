@@ -102,7 +102,7 @@ never picked for you.
   portal's own page, then sign in again.
 - Several failed sign-ins lock a portal account, so ecw stops sending the stored
   password by itself once the portal refuses it, says that the account is locked,
-  or twice in a row gives no readable answer (the second time at least 15 minutes
+  asks for another step, or twice in a row gives no readable answer (the second time at least 15 minutes
   after the first). Commands are exit 3 then. A rate limit, a server error or no
   connection does not count. `auth status` says what happened. `auth login --overwrite` stores the
   account's current password and goes on; `auth retry` sends the stored one once
@@ -115,7 +115,7 @@ never picked for you.
 | `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its sign-ins at the practices in this config |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
-| `auth login\|status\|retry\|logout\|reset` | The stored sign-in per profile and practice. `status --json` says in `password_block` what stopped the stored password from being sent. `retry` asks, then sends it once more (`auth-retry/v1`) |
+| `auth login\|status\|retry\|logout\|reset` | The stored sign-in per profile and practice. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more). `authenticated` is false while that holds the password back; after `again_at` it does not. `retry` asks, then sends it once more (`auth-retry/v1`) |
 | `patients list` | The login's patient, under an id ecw derives from the health record's patient identifier (`patient-list/v1`) |
 | `records export --ndjson [--since D]` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
 | `documents list` | The health record and the published documents, newest first (`document-list/v1`); `--since`, `--until`, `--limit`. With `--since` or `--until`, only published documents |
@@ -130,7 +130,7 @@ never picked for you.
 | 0 | ok |
 | 1 | other errors. From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 2 | usage |
-| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. `password_refused` and `account_locked` are also the reasons when this command's own try gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 4 | not found |
 | 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
 | 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
@@ -199,6 +199,8 @@ sign-ins and settings. Scripts change where they relied on one of these:
   now with `error.reason` `key_not_read`.
 - `ECW_ORG` is not read either. Pass `--org`.
 - `auth login` asks the keychain before it reads the password.
+- `error.reason` for a refused password is `password_refused` (it was
+  `credential_refused`): nothing is sent again until a person acts.
 - A read whose renewed sign-in could not be stored succeeds with a warning. It
   failed.
 - A stored password that the portal refused, or that met a locked account, is not

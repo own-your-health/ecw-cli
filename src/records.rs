@@ -71,9 +71,9 @@ const EMPTY_RECORD: pk_cli_core::Reason = pk_cli_core::Reason::Provider("empty_h
 /// session, so a session that ends partway runs all three again on the new
 /// one, once.
 pub fn fetch_ccda(reader: &mut Reader) -> Result<Vec<u8>, CliError> {
-    let attempts_before = reader.sign_in_attempts();
+    let session = reader.session();
     match ccda_steps(reader) {
-        Err(e) if e.reason() == Some(EMPTY_RECORD) && reader.sign_in_attempts() > attempts_before => ccda_steps(reader),
+        Err(e) if e.reason() == Some(EMPTY_RECORD) && reader.session() != session => ccda_steps(reader),
         other => other,
     }
 }

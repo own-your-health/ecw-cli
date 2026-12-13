@@ -51,7 +51,7 @@ The answer is a 302:
 | `…/jsp/jspnew/template.jsp?templateUrl=loginfailed` | User name or password refused (seen live) | exit 3, `password_refused` |
 | `…/template.jsp?templateUrl=locked` | Locked after failed sign-ins (from the script) | exit 3, `account_locked` |
 | the sign-in page | Not signed in | exit 5 |
-| anywhere else | Signed in: ecw follows it on the portal and requires that the page it lands on is not the sign-in form | stored |
+| anywhere else | ecw follows it on the portal. Landing on `<root>/jsp/jspnew/dashboard.jsp` is a sign-in (seen live). After any other page ecw reads the dashboard: one that answers is a sign-in too | stored, or exit 3, `password_needs_person` |
 
 What an answer to step 4 says of a stored password:
 
@@ -59,7 +59,8 @@ What an answer to step 4 says of a stored password:
 |---|---|
 | `loginfailed` | does not send it (`refused`) |
 | `locked` | does not send it (`locked`) |
-| none after the request went out, the sign-in page, or another answer with no redirect | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
+| a page that is not the dashboard, with a dashboard that does not answer after it | does not send it (`needs_person`): a code, new terms or a new password. No such step has been seen; the portal sends whoever has no session to the sign-in page |
+| none after the request went out or for the page it leads to, the sign-in page, or another answer with no redirect | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
 | 429, a 5xx, no connection, a failure in steps 1 to 3 | sends it: the password was not judged |
 
 Within one command the first sign-in that fails is the last: every later request

@@ -13,6 +13,7 @@ patient portal, for medrec (`medrec import --from ecw`). Rust, on cli-common
 | `src/orgs.rs` | Practices: the portal root, its checks, the healow list lookup |
 | `src/check.rs` | `orgs check` |
 | `src/password_guard.rs` | What came of the last try of the stored password, and whether a run may send it |
+| `src/reauth.rs` | One renewal per run. Goes at the next cli-common pin |
 | `src/portal.rs` | The portal client: sign-in handshake, cookies, signed-out detection |
 | `src/auth.rs` | `auth *`, and `Reader`: reads that sign in again when a session ends |
 | `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
@@ -49,16 +50,18 @@ first.
 
 ## The portal
 
-Read `docs/api.md` before changing a request. Every failed sign-in counts
-toward the portal's lock: never retry a refused sign-in, and sign in again
-at most once per command (`Reader`, `src/reauth.rs`), failed or not.
+Read `docs/api.md` before changing a request. Every failed sign-in counts toward
+the portal's lock: never retry a refused sign-in without a person (only `auth
+retry` does, after asking or with `--force`), and sign in again at most once per
+command (`Reader`, `src/reauth.rs`), failed or not.
 
 That sign-in runs inside `LoginStore::renew`, which reads the stored one again
 under the lock. The stored password goes through `send_password` only
 (`src/password_guard.rs`, which knows no portal): it is on record before it is
 sent, and a try that did not sign in stops the next command. `Client::sign_in`
-says what an answer means. A new answer of the portal is `Unsigned::untried` only
-when it shows that the password was not judged.
+says what an answer means, and takes only the dashboard for a session. A new
+answer of the portal is `Unsigned::untried` only when it shows that the password
+was not judged.
 
 ## Tests are offline, always
 

@@ -45,6 +45,12 @@ pub struct State {
     /// after it fails with a server error.
     pub end_on_file: bool,
     pub sign_in_broken: bool,
+    /// The account's password now, when it is not [`PASSWORD`].
+    pub password: Option<&'static str>,
+    /// The portal says that the account is locked.
+    pub locked: bool,
+    /// Sign-in posts get no answer: the connection closes.
+    pub no_answer: bool,
 }
 
 pub struct Mock {
@@ -245,10 +251,18 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
             if state.lock().unwrap().sign_in_broken {
                 return respond(&mut stream, "500 Internal Server Error", &[], "");
             }
-            let good = req.form("nact").as_deref() == Some("1")
+            let (password, locked, no_answer) = {
+                let s = state.lock().unwrap();
+                (s.password.unwrap_or(PASSWORD), s.locked, s.no_answer)
+            };
+            if no_answer {
+                return;
+            }
+            let good = !locked
+                && req.form("nact").as_deref() == Some("1")
                 && req.form("token").as_deref() == Some("00000000-0000-0000-0000-000000aaaac3")
                 && req.form("loginUser").as_deref() == Some(USERNAME)
-                && req.form("passwordPM").is_some_and(|pm| decrypt(&pm) == PASSWORD)
+                && req.form("passwordPM").is_some_and(|pm| decrypt(&pm) == password)
                 && req.form("pwdStore").is_none();
             if good {
                 let session = format!("S{}", counter.fetch_add(1, Ordering::Relaxed));
@@ -273,7 +287,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, counter: &AtomicUsize) {
                     "302 Found",
                     &[(
                         "Location",
-                        "/portal1/jsp/jspnew/template.jsp?templateUrl=loginfailed".to_string(),
+                        format!(
+                            "/portal1/jsp/jspnew/template.jsp?templateUrl={}",
+                            if locked { "locked" } else { "loginfailed" }
+                        ),
                     )],
                     "",
                 );

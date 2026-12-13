@@ -48,10 +48,19 @@ The answer is a 302:
 
 | `Location` | Meaning | ecw |
 |---|---|---|
-| `…/jsp/jspnew/template.jsp?templateUrl=loginfailed` | User name or password refused (seen live) | exit 3, `credential_refused` |
-| `…/template.jsp?templateUrl=locked` | Locked after failed sign-ins (from the script) | exit 3 |
+| `…/jsp/jspnew/template.jsp?templateUrl=loginfailed` | User name or password refused (seen live) | exit 3, `password_refused` |
+| `…/template.jsp?templateUrl=locked` | Locked after failed sign-ins (from the script) | exit 3, `account_locked` |
 | the sign-in page | Not signed in | exit 5 |
 | anywhere else | Signed in: ecw follows it on the portal and requires that the page it lands on is not the sign-in form | stored |
+
+What an answer to step 4 says of a stored password:
+
+| Answer | Next command |
+|---|---|
+| `loginfailed` | does not send it (`refused`) |
+| `locked` | does not send it (`locked`) |
+| none after the request went out, the sign-in page, or another answer with no redirect | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
+| 429, a 5xx, no connection, a failure in steps 1 to 3 | sends it: the password was not judged |
 
 A good sign-in lands on `<root>/jsp/jspnew/dashboard.jsp`; ecw keeps that
 path as the sign-in's home page (`auth status` shows it).
@@ -60,10 +69,11 @@ path as the sign-in's home page (`auth status` shows it).
 
 The session is the `JSESSIONID` cookie (with `logintoken` and the gateway's
 affinity cookie). ecw keeps the cookies in the vault and writes them back
-after a read, only over the sign-in the run started with, and no more in a run
-once another process held the lock past the wait. An ended session answers a
+after a read, only over those the run read before, and no more in a run once
+another process held the lock past the wait. An ended session answers a
 page with a redirect to the sign-in page; ecw then signs in again once with the
-stored password and repeats the read.
+stored password, under its lock and within 60 seconds, and repeats the read. When
+another command has signed in meanwhile, it reads with that session instead.
 
 The sign-in page itself always shows the sign-in form, signed in or not,
 so a read of it (or of `/`) looks like an ended session every time. Read a
@@ -178,7 +188,7 @@ trailer: a run tries one sign-in at most.
 - **A refused sign-in is a redirect, not a 401.** The status is 302 either
   way; only `Location` tells.
 - **Every failed sign-in counts toward the lock.** ecw signs in again at
-  most once per command, and never after a refusal.
+  most once per command, and no command does after a refusal.
 
 ## The patient API (healow)
 

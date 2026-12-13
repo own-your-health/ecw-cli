@@ -8,6 +8,7 @@ pub mod check;
 pub mod cli;
 pub mod fsutil;
 pub mod orgs;
+pub mod password_guard;
 pub mod portal;
 pub mod read;
 pub mod records;

@@ -20,7 +20,9 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   anything is sent.
 - Stores one vault entry per profile and practice, `<storage name>/<org>`: the
   user name, the password, the session's cookies, the path of the page the
-  sign-in landed on, and two times. The vault
+  sign-in landed on, and two times. Beside them is what came of the last try of
+  the password when it did not sign in: why, when, and a random id of that
+  password, neither the password nor a hash of it. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/ecw/vault/`, with one key in the keychain (service
   `piekstra.ecw`, account `vault-key`). A secret never goes on a command
@@ -28,8 +30,10 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - The config file (`0600`) holds the profile names, their storage names and the practices'
   portal addresses: no secret, no user name, no record.
 - Every write and removal of a sign-in holds one lock,
-  `~/.config/ecw/token-refresh.lock`. A command stores a renewed sign-in only
-  over the one it started with.
+  `~/.config/ecw/token-refresh.lock`. A sign-in again reads the stored one again
+  under it, and one for another account is refused with nothing sent.
+- The stored password is sent by itself only until a try does not sign in, so ecw
+  cannot lock the account by repeating it (README, "What needs a person").
 - `auth logout` removes the sign-in it names, and `profiles remove` the
   profile's sign-ins at the practices in this config. Neither needs the vault
   key. A sign-in at a practice only another config has stays until `profiles

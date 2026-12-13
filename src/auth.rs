@@ -5,22 +5,25 @@
 //! A sign-in is the portal account's user name and password, kept with the
 //! session's cookies through [`LoginStore`], which alone knows where.
 
+use std::cell::Cell;
 use std::io::Write;
+use std::time::Duration;
 
 use pk_cli_auth::profile::store_signin;
 use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
-use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::{output, CliError};
+use pk_cli_core::{confirm, output, CliError};
 use pk_cli_secrets::{OnePassword, Secret};
 use serde_json::json;
 
 use crate::app::configured;
 use crate::cli::{LoginCmd, BIN};
 use crate::orgs::Org;
+use crate::password_guard::{send_password, PasswordBlock, PasswordGuard, Why};
 use crate::portal::{Answer, Client, Jar};
 use crate::session::{self, Login, LoginStore, Seen};
 
@@ -119,7 +122,9 @@ fn login_in(
         return Err(CliError::Usage("the password is empty".into()));
     }
     let mut client = Client::new(&root_of(org)?, Jar::default())?;
-    let home = client.sign_in(&username, &password)?;
+    let home = client
+        .sign_in(&username, &password)
+        .map_err(|unsigned| unsigned.error)?;
     let now = crate::time::now_rfc3339();
     let login = Login {
         username,
@@ -128,6 +133,7 @@ fn login_in(
         signed_in_at: Some(now.clone()),
         used_at: Some(now),
         home: Some(home),
+        guard: PasswordGuard::for_new_password()?,
     };
     store_signin(&store.lock, load, signed_in, |_| store.put(signed_in, org_name, &login))?;
     if !quiet {
@@ -137,6 +143,41 @@ fn login_in(
         output::json(&AuthLogin::stored(true).to_json());
     }
     Ok(())
+}
+
+/// The command that stores a password again.
+fn sign_in_again(profile: &ProfileName, org: &str) -> String {
+    format!("{BIN} auth login --overwrite --profile {profile} --org {org} --username <USERNAME> --stdin")
+}
+
+/// What a person can do about `block`.
+fn way_on(profile: &ProfileName, org: &str, block: &PasswordBlock) -> String {
+    let new = sign_in_again(profile, org);
+    let retry = format!("{BIN} auth retry --profile {profile} --org {org}");
+    match (block.why, &block.again_at) {
+        (_, Some(at)) => format!("a command after {at} sends it once more, and {retry} now"),
+        (Why::Refused, None) => format!("with the account's current password, {new}"),
+        (Why::Locked, None) => format!(
+            "wait, or reset the password on the portal's own sign-in page or with the practice; then {new}, or with the \
+             same password {retry}"
+        ),
+        (Why::NeedsPerson, None) => {
+            format!("sign in on the portal's own page first; then {retry}, or with another password, {new}")
+        }
+        (Why::OutcomeUnknown, None) => format!("{retry} sends it once more; with another password, {new}"),
+    }
+}
+
+/// An earlier run's try of the stored password stops this one. Nothing is sent.
+fn blocked(profile: &ProfileName, org: &str, block: &PasswordBlock) -> CliError {
+    CliError::Auth(format!(
+        "the password stored for profile `{profile}` at `{org}` was sent on {}, and the portal {}; it is not sent \
+         again by itself, since failed sign-ins lock the account",
+        block.at,
+        block.why.said()
+    ))
+    .because(block.why.reason())
+    .with_remedy(way_on(profile, org, block))
 }
 
 // ---------------------------------------------------------------- status
@@ -173,7 +214,11 @@ pub fn status(stored_profile: &StoredProfile, org_name: &str, json: bool, quiet:
         false => Box::new(std::io::stderr()),
     };
     let (stored, login) = held_by(&LoginStore::open()?, stored_profile, org_name, &mut *say)?;
-    let mut status = AuthStatus::new(true, login.is_some(), AuthMethod::Password);
+    let record = login.as_ref().and_then(|l| l.guard.record().cloned());
+    let stopped = login
+        .as_ref()
+        .is_some_and(|l| l.guard.blocked(crate::time::now()).is_some());
+    let mut status = AuthStatus::new(true, login.is_some() && !stopped, AuthMethod::Password);
     status.account = Some(format!("{profile}/{org_name}"));
     status.credential_in_keychain = Some(stored);
     let signed_in_at = login.as_ref().and_then(|l| l.signed_in_at.clone());
@@ -185,7 +230,10 @@ pub fn status(stored_profile: &StoredProfile, org_name: &str, json: bool, quiet:
         v["signed_in_at"] = json!(signed_in_at);
         v["used_at"] = json!(used_at);
         v["home"] = json!(home);
-        v["renews_itself"] = json!(login.is_some());
+        v["renews_itself"] = json!(login.is_some() && !stopped);
+        if let Some(b) = &record {
+            v["password_block"] = json!({ "why": b.why, "at": b.at, "again_at": b.again_at });
+        }
         output::json(&v);
     } else {
         status.render();
@@ -198,9 +246,49 @@ pub fn status(stored_profile: &StoredProfile, org_name: &str, json: bool, quiet:
         if let Some(page) = &home {
             println!("Home page:     {page}");
         }
-        if login.is_some() {
+        if let Some(b) = &record {
+            println!("Password:      sent on {}; the portal {}", b.at, b.why.said());
+            println!("               {}", way_on(profile, org_name, b));
+        } else if login.is_some() {
             println!("Renewal:       signs in again by itself with the stored password");
         }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- retry
+
+/// `auth retry`: a person confirmed that the stored password is sent once more,
+/// after a try that stopped the runs. Whatever comes of it is on record again.
+pub fn retry(
+    config: ConfigStore,
+    profile: &StoredProfile,
+    org_name: &str,
+    org: &Org,
+    common: &pk_cli_core::CommonArgs,
+    force: bool,
+) -> Result<(), CliError> {
+    let what = "send the stored password once more";
+    confirm::require_confirmable(force, common.interactive(), what)?;
+    let mut reader = Reader::open(config, profile, org_name, org, common.quiet)?;
+    let Some(block) = reader.login.guard.record().cloned() else {
+        return Err(CliError::Usage(format!(
+            "nothing stops the password stored for profile `{}` at `{org_name}`: every command sends it when it has to",
+            profile.name()
+        )));
+    };
+    let question = format!(
+        "The password was sent on {} and the portal {}. Send it once more? A failed sign-in counts toward the \
+         account's lock",
+        block.at,
+        block.why.said()
+    );
+    confirm::confirm(force, &question)?;
+    reader.retry()?;
+    if common.json {
+        output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true }));
+    } else if !common.quiet {
+        eprintln!("signed in; commands sign in by themselves again");
     }
     Ok(())
 }
@@ -340,6 +428,8 @@ pub struct Reader {
     write_backs: WriteBacks,
     client: Client,
     quiet: bool,
+    /// The cookies as this run last read or wrote them in the vault.
+    kept: Option<String>,
     /// Whether this run has tried a sign-in already: a second ended session
     /// in one run is an error, not another sign-in.
     signed_in: bool,
@@ -404,6 +494,7 @@ impl Reader {
                 ..Default::default()
             },
             org: org_name.to_string(),
+            kept: cookies_of(&login),
             login,
             client,
             quiet,
@@ -433,7 +524,12 @@ impl Reader {
             Some(a) if !Client::signed_out(&a) => a,
             _ => {
                 self.sign_in_again()?;
-                let again = self.client.get(&url)?;
+                let mut again = self.client.get(&url)?;
+                // What it found can be another run's session, ended since.
+                if Client::signed_out(&again) && !self.signed_in {
+                    self.sign_in_again()?;
+                    again = self.client.get(&url)?;
+                }
                 if Client::signed_out(&again) {
                     return Err(CliError::Auth(
                         "the portal answered with its sign-in page right after a sign-in".into(),
@@ -467,18 +563,25 @@ impl Reader {
         }
     }
 
-    /// Keep the sign-in as it is now, with the time of the read, unless another
-    /// sign-in replaced it or the profile was removed meanwhile.
+    /// Keep the time of the read, and the cookies while the stored ones are those
+    /// this run has: another run can have signed in since. Not over another
+    /// sign-in, and not for a profile that was removed meanwhile.
     fn save(&mut self) {
-        self.login.used_at = Some(crate::time::now_rfc3339());
-        self.login.cookies = Some(Secret::new(self.client.jar.header()));
+        let (kept, now) = (self.kept.clone(), self.client.jar.header());
+        let stored_now = Cell::new(false);
         let load = || configured(&self.config);
-        let wrote = self.write_backs.run(|| {
+        self.write_backs.run(|| {
             self.store
-                .put_back(load, &self.profile, &self.org, &self.seen, &self.login)
+                .put_back(load, &self.profile, &self.org, &self.seen, |stored| {
+                    stored.used_at = Some(crate::time::now_rfc3339());
+                    if cookies_of(stored) == kept {
+                        stored.cookies = Some(Secret::new(now.clone()));
+                        stored_now.set(true);
+                    }
+                })
         });
-        if wrote {
-            self.seen = self.login.seen();
+        if stored_now.get() {
+            self.kept = Some(now);
         }
     }
 
@@ -487,34 +590,94 @@ impl Reader {
         u32::from(self.signed_in)
     }
 
+    /// Clear the record and sign in again, if the stored sign-in is still the
+    /// one this run read.
+    fn retry(&mut self) -> Result<(), CliError> {
+        let load = || configured(&self.config);
+        let cleared = self
+            .store
+            .put_back(load, &self.profile, &self.org, &self.seen, |l| l.guard.clear())?;
+        if !cleared {
+            return Err(CliError::Usage(
+                "another command changed the stored sign-in meanwhile; run this again".into(),
+            ));
+        }
+        self.renew()
+    }
+
+    fn renew(&mut self) -> Result<(), CliError> {
+        self.sign_in_again()
+    }
+
+    /// A session again, under the lock ([`LoginStore::renew`]): the one another
+    /// run stored meanwhile, or a new sign-in with the password as it is stored
+    /// now, unless an earlier try of it stops this one.
     fn sign_in_again(&mut self) -> Result<(), CliError> {
         if self.signed_in {
             return Err(CliError::Auth("the portal ended the session twice in one run".into()));
         }
-        if !self.quiet {
-            eprintln!("the kept session has ended; signing in again");
+        let (client, quiet, kept) = (&mut self.client, self.quiet, &self.kept);
+        let (profile, org) = (self.profile.name(), self.org.as_str());
+        let asked = Cell::new(false);
+        let config = &self.config;
+        let renewed = self.store.renew(
+            || configured(config),
+            &self.profile,
+            org,
+            &self.login.username,
+            |stored| cookies_of(stored) == *kept || stored.cookies.is_none(),
+            |stored, save| {
+                // Marked before the attempt: a failed sign-in, of any kind, is the
+                // run's one. Failed sign-ins count toward the portal's lock.
+                asked.set(true);
+                let home = send_password(
+                    stored,
+                    |l| &mut l.guard,
+                    crate::time::now(),
+                    save,
+                    |b| blocked(profile, org, b),
+                    |l| {
+                        if !quiet {
+                            eprintln!("the kept session has ended; signing in again");
+                        }
+                        client.limit(Some(RENEWAL_LIMIT));
+                        let home = client.sign_in(&l.username, &l.password);
+                        client.limit(None);
+                        home
+                    },
+                )
+                .map_err(|e| match stored.guard.record() {
+                    // The first run it happened to says what to do too.
+                    Some(b) if e.reason() != Some(b.why.reason()) || b.why == Why::Refused => {
+                        e.with_remedy(way_on(profile, org, b))
+                    }
+                    _ => e,
+                })?;
+                stored.home = Some(home);
+                stored.cookies = Some(Secret::new(client.jar.header()));
+                stored.signed_in_at = Some(crate::time::now_rfc3339());
+                Ok(())
+            },
+        );
+        self.signed_in |= asked.get();
+        let (login, unstored) = renewed?;
+        self.kept = cookies_of(&login);
+        self.client.jar = self.kept.as_deref().map(Jar::parse).unwrap_or_default();
+        self.seen = login.seen();
+        self.login = login;
+        if let Some(e) = unstored {
+            self.write_backs.run(|| Err(e));
         }
-        // Marked before the attempt: a failed sign-in, of any kind, is the
-        // run's one. Failed sign-ins count toward the portal's lock.
-        self.signed_in = true;
-        let home = self
-            .client
-            .sign_in(&self.login.username, &self.login.password)
-            .map_err(|e| {
-                if e.is_auth() {
-                    e.with_remedy(format!(
-                        "{BIN} auth login --profile {} --org {} --overwrite with the account's current password",
-                        self.profile.name(),
-                        self.org
-                    ))
-                } else {
-                    e
-                }
-            })?;
-        self.login.home = Some(home);
-        self.login.signed_in_at = Some(crate::time::now_rfc3339());
         Ok(())
     }
+}
+
+/// How long a sign-in's requests may take together. It holds the lock, which
+/// another run waits 75 seconds for.
+const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
+
+fn cookies_of(login: &Login) -> Option<String> {
+    login.cookies.as_ref().map(|c| c.expose().to_string())
 }
 
 /// `api GET <PATH>`: the answer's body on stdout or to a file, its status
@@ -585,6 +748,7 @@ mod tests {
             cookies: None,
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
+            guard: Default::default(),
             home: None,
         }
     }

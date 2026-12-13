@@ -100,8 +100,13 @@ never picked for you.
 - If the portal ever answers a sign-in with a step for a person (a code, new
   terms to accept), ecw stops with exit 3 and says so; do that step on the
   portal's own page, then sign in again.
-- Several failed sign-ins lock a portal account. ecw signs in again at most
-  once per command and stops on a refused password.
+- Several failed sign-ins lock a portal account, so ecw sends the stored password
+  by itself only until a try does not sign in. When the portal refuses it or
+  says that the account is locked, no later command sends it again (exit 3).
+  After a try without an answer one command may send it once more, 15 minutes
+  later. `auth status` says what happened. `auth login --overwrite` stores the
+  account's current password and goes on; `auth retry` sends the stored one once
+  more.
 
 ## Commands
 
@@ -110,7 +115,7 @@ never picked for you.
 | `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its sign-ins at the practices in this config |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
-| `auth login\|status\|logout\|reset` | The stored sign-in per profile and practice |
+| `auth login\|status\|retry\|logout\|reset` | The stored sign-in per profile and practice. `status --json` says in `password_block` what stopped the stored password from being sent. `retry` asks, then sends it once more (`auth-retry/v1`) |
 | `patients list` | The login's patient, under an id ecw derives from the health record's patient identifier (`patient-list/v1`) |
 | `records export --ndjson [--since D]` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
 | `documents list` | The health record and the published documents, newest first (`document-list/v1`); `--since`, `--until`, `--limit`. With `--since` or `--until`, only published documents |
@@ -125,10 +130,10 @@ never picked for you.
 | 0 | ok |
 | 1 | other errors. From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 2 | usage |
-| 3 | no sign-in is stored, or the portal refused it or asks for a person. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 4 | not found |
 | 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
-| 6 | a destructive command (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+| 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
 
 The health record is what the portal's "Personal Health Record" page
 offers: the practice's summary of problems, medications, allergies, results,
@@ -164,10 +169,12 @@ may still use a listed one.
 bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
 --provider-profile <NEW NAME>`.
 
-A command that renews its sign-in, or reads with it, stores it back only over
-the one it started with: never over a newer sign-in, and not for a profile that
-was removed meanwhile. In those two cases it stores nothing and says nothing.
-When storing fails for another reason, such as a lock held too long, the
+A command signs in again under a lock and reads the stored sign-in again there,
+so it takes the session another command stored meanwhile, and a new password.
+After a read it stores the time of the read, and the cookies while the stored
+ones are those it read: not over another command's newer session, not over
+another sign-in, and not for a profile that was removed meanwhile; then it says
+nothing. When storing fails for another reason, such as a lock held too long, the
 command goes on with a warning.
 
 `profiles remove` removes the profile's sign-ins at the practices in this
@@ -194,6 +201,9 @@ sign-ins and settings. Scripts change where they relied on one of these:
 - `auth login` asks the keychain before it reads the password.
 - A read whose renewed sign-in could not be stored succeeds with a warning. It
   failed.
+- A stored password that did not sign in is not sent again by the next command.
+  Each one sent it again, which could lock the account. Going back to v0.1.0
+  does that again.
 
 Going back to v0.1.0 works until a profile is added or renamed. After that
 v0.1.0 refuses the config (exit 1, "was written by a newer version") and

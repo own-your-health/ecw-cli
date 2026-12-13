@@ -286,10 +286,10 @@ pub fn retry(
     confirm::require_confirmable(force, common.interactive(), what)?;
     let mut reader = Reader::open(config, profile, org_name, org, common.quiet)?;
     let Some(block) = reader.login.guard.record().cloned() else {
-        // No record holds the password back, so the next command signs in with
-        // it when it has to: what `auth status` calls signed in.
+        // `signed_in` says that a sign-in is stored, as `auth status` does. Nobody
+        // asked whether its password is right: `sent`.
         if common.json {
-            output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "org": org_name }));
+            output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "sent": false, "org": org_name }));
         } else if !common.quiet {
             eprintln!(
                 "nothing to retry: no failed try holds back the password stored for profile `{}` at `{org_name}`",
@@ -307,7 +307,7 @@ pub fn retry(
     confirm::confirm(force, &question)?;
     reader.sign_in_again(Sender::Person(&block))?;
     if common.json {
-        output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "org": org_name }));
+        output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "sent": true, "org": org_name }));
     } else if !common.quiet {
         eprintln!("signed in; commands sign in by themselves again");
     }

@@ -899,12 +899,14 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         assert_eq!(w.mock.sign_ins(), 3);
 
         set(|s| s.sign_in_broken = false);
-        assert_eq!(json_of(&retry().success())["org"], "clinic");
+        let done = json_of(&retry().success());
+        assert_eq!((&done["org"], &done["sent"]), (&"clinic".into(), &true.into()));
         assert_eq!(w.mock.sign_ins(), 4);
         let (after, _, status) = read_then_status(&w);
         assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
         // Nothing is left to retry, and nothing is sent.
-        assert_eq!(json_of(&retry().success())["signed_in"], true);
+        let again = json_of(&retry().success());
+        assert_eq!((&again["signed_in"], &again["sent"]), (&true.into(), &false.into()));
         assert_eq!(w.mock.sign_ins(), 4);
     }
 

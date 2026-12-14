@@ -54,6 +54,7 @@ impl Env {
     fn ecw(&self) -> Command {
         let mut cmd = support_bin::command();
         cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
+            .env("ECW_TEST_KEYS", "1")
             .env("XDG_CONFIG_HOME", &self.config)
             // A config write takes its lock under HOME.
             .env("HOME", self.config.join("home"))

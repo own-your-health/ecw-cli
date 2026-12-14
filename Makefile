@@ -18,10 +18,11 @@ release:
 	@$(SIGN)
 
 test:
-	$(CARGO) test
+	$(CARGO) test --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy -- -D warnings
 
 fmt:
 	$(CARGO) fmt
@@ -54,6 +55,7 @@ SMOKE_CONFIG := $(CURDIR)/target/smoke-config
 HERMETIC := HOME=$(SMOKE_CONFIG)/home ECW_KEYCHAIN_SERVICE=piekstra.ecw.hermetic-tests XDG_CONFIG_HOME=$(SMOKE_CONFIG) \
 	ECW_TEST_PORTAL_ROOT=http://127.0.0.1:9/portal1
 smoke: build
+	@! grep -aq ECW_TEST_KEYS target/debug/$(BIN)
 	@./target/debug/$(BIN) --version >/dev/null
 	@./target/debug/$(BIN) info >/dev/null
 	@./target/debug/$(BIN) completions bash >/dev/null

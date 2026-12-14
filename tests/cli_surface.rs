@@ -43,6 +43,7 @@ fn configured() -> std::path::PathBuf {
 fn ecw_in(config: std::path::PathBuf) -> Command {
     let mut cmd = support_bin::command();
     cmd.env("ECW_KEYCHAIN_SERVICE", "piekstra.ecw.hermetic-tests")
+        .env("ECW_TEST_KEYS", "1")
         .env("HOME", config.join("home"))
         .env("XDG_CONFIG_HOME", config)
         // No test reaches a portal: a read that got past its checks would
@@ -357,4 +358,58 @@ fn config_show_holds_no_secret() {
     let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert_eq!(v["schema"], "config/v1");
     assert!(v["orgs"]["clinic"]["portal"].is_string());
+}
+
+/// `auth reset` is cli-common's: `auth-reset/v1` counts what went as
+/// `entries_removed`, and as `sessions_removed` (0.3.0; it was `removed`).
+#[test]
+fn auth_reset_counts_the_sessions_it_removes() {
+    let out = ecw().args(["auth", "reset", "--force", "--json"]).assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["schema"], "auth-reset/v1", "{v}");
+    assert_eq!(v["sessions_removed"], 0, "{v}");
+    assert_eq!(v["entries_removed"], 0, "{v}");
+    assert_eq!(v["ended_at_provider"], false, "{v}");
+    assert!(v.get("removed").is_none(), "{v}");
+}
+
+/// `auth key` reads the vault's key and says what came of it, with no profile:
+/// none yet is `absent`, exit 0.
+#[test]
+fn auth_key_says_what_the_keychain_did() {
+    let out = ecw().args(["auth", "key", "--json"]).assert().success();
+    let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        (&v["schema"], &v["outcome"]),
+        (&"auth-key/v1".into(), &"absent".into()),
+        "{v}"
+    );
+    ecw().args(["auth", "key", "--profile", "home"]).assert().code(2);
+}
+
+/// An export that fails before its stream begins ends stderr with its `--json`
+/// error document, for medrec to read its reason; stdout stays empty.
+#[test]
+fn an_export_that_fails_before_its_header_ends_stderr_with_its_error_document() {
+    let out = ecw()
+        .args([
+            "records",
+            "export",
+            "--profile",
+            "home",
+            "--org",
+            "clinic",
+            "--patient",
+            "p1",
+            "--ndjson",
+        ])
+        .assert()
+        .code(3);
+    let output = out.get_output();
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last = stderr.lines().last().unwrap();
+    let v: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("{stderr}"));
+    assert_eq!(v["error"]["code"], "auth", "{v}");
+    assert!(stderr.lines().next().unwrap().starts_with("error: "), "{stderr}");
 }

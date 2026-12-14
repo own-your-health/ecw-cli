@@ -12,8 +12,6 @@ patient portal, for medrec (`medrec import --from ecw`). Rust, on cli-common
 | `src/app.rs` | Dispatch; `profiles`, `orgs`, `config`, `info` |
 | `src/orgs.rs` | Practices: the portal root, its checks, the healow list lookup |
 | `src/check.rs` | `orgs check` |
-| `src/password_guard.rs` | What came of the last try of the stored password, and whether a run may send it |
-| `src/reauth.rs` | One renewal per run. Goes at the next cli-common pin |
 | `src/portal.rs` | The portal client: sign-in handshake, cookies, signed-out detection |
 | `src/auth.rs` | `auth *`, and `Reader`: reads that sign in again when a session ends |
 | `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
@@ -53,11 +51,11 @@ first.
 Read `docs/api.md` before changing a request. Every failed sign-in counts toward
 the portal's lock: never retry a refused sign-in without a person (only `auth
 retry` does, after asking or with `--force`), and sign in again at most once per
-command (`Reader`, `src/reauth.rs`), failed or not.
+command (`Reader`, `pk_cli_auth::reauth::RunRenewal`), failed or not.
 
 That sign-in runs inside `LoginStore::renew`, which reads the stored one again
 under the lock. The stored password goes through `send_password` only
-(`src/password_guard.rs`, which knows no portal): it is on record before it is
+(`pk_cli_auth::password_guard`, which knows no portal): it is on record before it is
 sent, and a try that did not sign in stops the next command. After a first try
 with no readable answer a command sends it once more, 15 minutes later; a try
 that was not judged stops nothing. `Client::sign_in` says what an answer means,
@@ -67,7 +65,9 @@ and takes only the dashboard for a session. A new answer of the portal is
 ## Tests are offline, always
 
 `cargo test` and `make verify` reach no portal and no keychain:
-`ECW_KEYCHAIN_SERVICE` makes the vault a test one with its key in a file,
+`ECW_KEYCHAIN_SERVICE` makes the vault a test one, with its key in a file
+when `ECW_TEST_KEYS` is set too, in a build with the feature `test-keys`
+(`make test` and `make lint` build with it; no release does),
 and `ECW_TEST_PORTAL_ROOT` points every practice at the mock portal in
 `tests/support` (127.0.0.1). Nothing a test runs opens a window or a
 dialog.

@@ -18,7 +18,7 @@ use pk_cli_secrets::Secret;
 use reqwest::blocking::Client as Http;
 use reqwest::header::{HeaderMap, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 
-use crate::password_guard::{Unsigned, Why};
+use pk_cli_auth::password_guard::{Unsigned, Why};
 
 /// What every request says it is. The portal serves its pages to a browser;
 /// this names ecw beside that.

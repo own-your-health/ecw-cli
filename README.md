@@ -118,6 +118,7 @@ never picked for you.
 | `profiles list\|add\|rename\|remove\|leftovers` | The logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`). Removing one removes its sign-ins at the practices in this config |
 | `orgs list\|add\|remove` | The practices, each by its portal (`org-list/v1`) |
 | `orgs check <NAME\|URL>` | The practice's name and code from its portal, and whether its patient API is on (`org-check/v1`) |
+| `auth key` | read the vault's key past every cache and say whether macOS asked (auth-key/v1); no profile. Run it once at the screen after an install or an update and choose "Always Allow"; `--no-dialog` then checks, exit 0 when the next read raises no dialog, exit 3 when it would |
 | `auth login\|status\|retry\|logout\|reset` | The stored sign-in per profile and practice. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more). `authenticated` is false while that holds the password back; after `again_at` it does not. `retry` asks, then sends it once more (`auth-retry/v1`). With nothing to retry it sends nothing, is exit 0 and prints `"sent": false`; `signed_in` then says only that a sign-in is stored, not that the password was accepted |
 | `patients list` | The login's patient, under an id ecw derives from the health record's patient identifier (`patient-list/v1`) |
 | `records export --ndjson [--since D]` | The health record (C-CDA) and every published document, each a `DocumentReference` with its `Binary`, as `records-stream/v1` |
@@ -131,12 +132,22 @@ never picked for you.
 | Exit code | When |
 | --- | --- |
 | 0 | ok |
-| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`ecw auth reset`), what is stored does not read (`ecw auth logout`), or the key was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits |
 | 2 | usage |
-| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 3 | no sign-in is stored, or the portal refused it or asks for a person. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`ECW_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `ecw auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key |
 | 4 | not found |
 | 5 | The portal or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another ecw held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
 | 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document (`{"error": {code, message, reason?,
+remedy?}}`) as the last line of stderr, so medrec reads why; stdout stays empty.
 
 The health record is what the portal's "Personal Health Record" page
 offers: the practice's summary of problems, medications, allergies, results,
@@ -185,6 +196,33 @@ config. One stored through another `--config`, at a practice this one does not
 have, stays: the command says so, and `profiles leftovers` lists it.
 
 ### Upgrading
+
+To 0.3.0 (cli-common v0.57.0, medical-common v0.6.21), nothing to do for
+sign-ins. Scripts change where they relied on one of these:
+
+- `auth reset` is cli-common's: `auth-reset/v1` counts what went as
+  `entries_removed`. `removed`, the same count, is still there and deprecated:
+  it goes at the next minor version; read `entries_removed`. It gives
+  `ended_at_provider: false` too, and `entries_of_no_profile` where the names
+  read without a dialog.
+- A command that nobody watches no longer waits for ever for the keychain:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`). Do
+  not run it again at once, since each run raises another dialog: answer it, or
+  run `ecw auth key` at the screen and choose Always Allow. `ECW_KEYCHAIN_WAIT`
+  sets another wait in seconds, `0` for none.
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- `ECW_KEYCHAIN_SERVICE` no longer puts the vault's key in a file: in a release
+  build that service's key is a keychain item.
+- New: `auth key`, and the error document at the end of stderr of an export
+  that failed before its stream began.
+
+Going back: the first `profiles add` or `rename` of this release keeps the
+config as it was, in `config.json.before-storage-names`. To return to 0.2.0,
+install it and put that file in the place of `config.json`. Profiles added
+since are not in it.
+
+From 0.1.x:
 
 Nothing to do for sign-ins: the profiles you have keep their names,
 sign-ins and settings. Scripts change where they relied on one of these:
